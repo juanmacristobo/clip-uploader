@@ -50,6 +50,7 @@
           <span>Texto base <small class="counter" data-for="base"></small></span>
           <textarea id="base-text" rows="4" placeholder="Lo que querés decir. Se copia a cada red hasta que la edites."></textarea>
         </label>
+        <div class="tpl-bar" data-insert="base"></div>
         <div id="per-network"></div>
 
         <h2>¿Cuándo?</h2>
@@ -107,6 +108,22 @@
         <label class="option"><input type="checkbox" name="delete_uploads_when_done">
           <span>Borrar el video de <code>data/uploads</code> cuando todas las redes terminaron bien.</span></label>
         <p class="muted" id="settings-saved" hidden>Guardado ✓</p>
+      </form>
+
+      <h2>Plantillas de texto</h2>
+      <p class="muted">Textos que repetís seguido (hashtags, firma, links). Al armar una publicación los sumás con un clic al texto base o al de una red.</p>
+      <div id="templates" class="cards"></div>
+      <form id="template-form" class="card tpl-form">
+        <h3 id="template-form-title">Nueva plantilla</h3>
+        <input type="hidden" name="tpl_id">
+        <label class="field"><span>Nombre</span>
+          <input type="text" name="tpl_name" maxlength="60" placeholder="Ej: Hashtags gaming" required></label>
+        <label class="field"><span>Texto</span>
+          <textarea name="tpl_text" rows="3" placeholder="#clips #gaming #shorts" required></textarea></label>
+        <div class="actions">
+          <button type="submit" class="primary">Guardar plantilla</button>
+          <button type="button" class="secondary" id="template-cancel" hidden>Cancelar edición</button>
+        </div>
       </form>
 
       <h2>Herramientas</h2>

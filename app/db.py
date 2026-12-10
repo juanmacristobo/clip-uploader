@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT
+);
 CREATE TABLE IF NOT EXISTS oauth_states (
     state TEXT PRIMARY KEY,
     platform TEXT NOT NULL,
@@ -251,3 +258,27 @@ class Database:
 
     def interrupted_jobs(self) -> list[dict]:
         return self.all("SELECT * FROM jobs WHERE status IN (?, ?)", (SUBIENDO, PROCESANDO))
+
+    # --- plantillas de texto (hashtags, firmas, etc.) ---
+    def list_templates(self) -> list[dict]:
+        return self.all("SELECT * FROM templates ORDER BY name COLLATE NOCASE, id")
+
+    def get_template(self, template_id: int) -> dict | None:
+        return self.one("SELECT * FROM templates WHERE id = ?", (template_id,))
+
+    def create_template(self, name: str, text: str) -> int:
+        now = iso(now_utc())
+        cur = self.execute(
+            "INSERT INTO templates(name, text, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (name, text, now, now),
+        )
+        return int(cur.lastrowid)
+
+    def update_template(self, template_id: int, name: str, text: str) -> None:
+        self.execute(
+            "UPDATE templates SET name = ?, text = ?, updated_at = ? WHERE id = ?",
+            (name, text, iso(now_utc()), template_id),
+        )
+
+    def delete_template(self, template_id: int) -> None:
+        self.execute("DELETE FROM templates WHERE id = ?", (template_id,))

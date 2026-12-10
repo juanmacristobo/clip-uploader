@@ -58,6 +58,7 @@ La primera vez `uv` descarga lo que necesita (tarda un minuto). Después se abre
 1. **Cuentas** → "Conectar" en cada red. Te lleva a la página de la red para autorizar y vuelve sola.
 2. **Nueva publicación** → arrastrá el clip. La app lo revisa con `ffprobe` y te dice qué red lo acepta y por qué no, si alguna no.
 3. Escribí el **texto base**: se copia a cada red hasta que edites el de una en particular. YouTube además lleva un título (se precarga con la primera línea).
+   - **Plantillas:** en **Ajustes → Plantillas de texto** guardás lo que repetís (hashtags, firma, links) y lo editás o borrás cuando quieras. Al armar la publicación, debajo del texto base y del texto de cada red aparecen botones `+ Nombre`: un clic suma la plantilla al final (o donde tengas el cursor), separada por una línea en blanco.
 4. Elegí **Ahora** o **Programar** y tocá Publicar.
 5. Vas al detalle: cada red muestra su estado (`Subiendo…`, `Procesando…`, `Publicado`, `Borrador enviado`, `Error`…) y el link cuando existe. Si una falla, **Reintentar** vuelve a intentar solo esa.
 6. **Historial** muestra todo, con filtros por "con error" y "programadas".

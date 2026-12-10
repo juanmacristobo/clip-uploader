@@ -151,3 +151,28 @@ def test_oauth_denied(settings, db):
     with TestClient(app) as c:
         r = c.get("/auth/instagram/callback?error=access_denied&error_description=El+usuario+canceló")
         assert r.status_code == 400 and "canceló" in r.text
+
+
+def test_templates_crud(client):
+    assert client.get("/api/templates").json() == []
+    r = client.post("/api/templates", json={"name": " Hashtags ", "text": "#clip #gaming\n"})
+    assert r.status_code == 200, r.text
+    tpl = r.json()
+    assert tpl["name"] == "Hashtags" and tpl["text"] == "#clip #gaming"
+    client.post("/api/templates", json={"name": "firma", "text": "Seguime para más"})
+    assert [t["name"] for t in client.get("/api/templates").json()] == ["firma", "Hashtags"]
+
+    r = client.put(f"/api/templates/{tpl['id']}", json={"name": "Hashtags", "text": "#clip"})
+    assert r.status_code == 200 and r.json()["text"] == "#clip"
+
+    assert client.delete(f"/api/templates/{tpl['id']}").status_code == 200
+    assert [t["name"] for t in client.get("/api/templates").json()] == ["firma"]
+    assert client.delete(f"/api/templates/{tpl['id']}").status_code == 404
+    assert client.put("/api/templates/999", json={"name": "x", "text": "y"}).status_code == 404
+
+
+def test_templates_validation(client):
+    assert client.post("/api/templates", json={"name": "  ", "text": "algo"}).status_code == 400
+    assert client.post("/api/templates", json={"name": "vacía", "text": "   "}).status_code == 400
+    assert client.post("/api/templates", json={"name": "x" * 61, "text": "algo"}).status_code == 400
+    assert client.post("/api/templates", json={"name": "larga", "text": "a" * 5001}).status_code == 400

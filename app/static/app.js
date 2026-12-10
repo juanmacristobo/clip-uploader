@@ -14,7 +14,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" }) : "";
 
-let state = { status: null, upload: null, edited: {}, refreshTimer: null };
+let state = { status: null, upload: null, edited: {}, refreshTimer: null, templates: [] };
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -44,8 +44,8 @@ function route() {
     loadAccounts();
     if (params.get("conectada")) banner(`¡${esc(NETS[params.get("conectada")]?.label || "Cuenta")} conectada!`, "ok");
   }
-  if (name === "ajustes") loadSettings();
-  if (name === "nueva") loadStatus().then(renderTargets);
+  if (name === "ajustes") { loadSettings(); loadTemplates().then(renderTemplateManager); }
+  if (name === "nueva") { loadStatus().then(renderTargets); loadTemplates().then(renderTemplateBars); }
 }
 window.addEventListener("hashchange", route);
 
@@ -130,12 +130,14 @@ function renderPerNetwork() {
       </div>` : ""}
       <label class="field"><span>${n === "youtube" ? "Descripción" : "Texto"} para ${NETS[n].label} <small class="counter" data-for="${n}:text" data-limit="${limits[n]}"></small></span>
         <textarea rows="3" data-net="${n}" data-kind="text"></textarea></label>
+      <div class="tpl-bar" data-insert="${n}"></div>
     </div>`).join("");
   document.querySelectorAll("#per-network [data-net]").forEach((el) => {
     const key = el.dataset.net + ":" + el.dataset.kind;
     if (keep[key] !== undefined) el.value = keep[key];
     el.addEventListener("input", () => { state.edited[key] = true; updateCounters(); });
   });
+  renderTemplateBars();
   syncTexts();
 }
 
@@ -332,6 +334,87 @@ $("#settings-form").addEventListener("change", async () => {
     delete_uploads_when_done: f.delete_uploads_when_done.checked }) });
   const ok = $("#settings-saved"); ok.hidden = false; setTimeout(() => (ok.hidden = true), 1500);
 });
+
+// ---------- plantillas de texto ----------
+async function loadTemplates() {
+  try { state.templates = await api("/api/templates"); } catch { state.templates = []; }
+  return state.templates;
+}
+
+// Botones "+ plantilla" debajo del texto base y de cada red
+function renderTemplateBars() {
+  document.querySelectorAll(".tpl-bar").forEach((bar) => {
+    bar.innerHTML = state.templates.length
+      ? `<span class="muted">Sumar plantilla:</span> ` + state.templates.map((t) =>
+          `<button type="button" class="chip tpl-chip" data-tpl="${t.id}" title="${esc(t.text)}">+ ${esc(t.name)}</button>`).join("")
+      : (bar.dataset.insert === "base" ? `<span class="muted">¿Usás siempre los mismos hashtags o firma? Guardalos como <a href="#ajustes">plantilla en Ajustes</a>.</span>` : "");
+    bar.querySelectorAll("[data-tpl]").forEach((b) => (b.onclick = () => {
+      const tpl = state.templates.find((t) => t.id === Number(b.dataset.tpl));
+      const where = bar.dataset.insert;
+      const el = where === "base" ? $("#base-text") : $(`#per-network [data-net=${where}][data-kind=text]`);
+      if (tpl && el) insertTemplate(el, tpl.text);
+    }));
+  });
+}
+
+// Agrega el texto al final, separado por una línea en blanco (o donde esté el cursor, si estabas escribiendo ahí)
+function insertTemplate(el, text) {
+  const v = el.value;
+  const focused = document.activeElement === el;
+  const pos = focused ? el.selectionEnd : v.length;
+  const before = v.slice(0, pos), after = v.slice(pos);
+  const sep = !before ? "" : before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  el.value = before + sep + text + after;
+  const caret = (before + sep + text).length;
+  el.focus(); el.setSelectionRange(caret, caret);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function renderTemplateManager() {
+  $("#templates").innerHTML = state.templates.length ? state.templates.map((t) => `
+    <div class="card tpl-card">
+      <div class="tpl-head"><strong>${esc(t.name)}</strong>
+        <span><button type="button" class="small" data-edit="${t.id}">Editar</button>
+        <button type="button" class="small" data-del="${t.id}">Borrar</button></span></div>
+      <div class="tpl-text">${esc(t.text)}</div>
+    </div>`).join("") : `<p class="muted">Todavía no tenés plantillas.</p>`;
+  document.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => {
+    const t = state.templates.find((x) => x.id === Number(b.dataset.edit));
+    const f = $("#template-form");
+    f.tpl_id.value = t.id; f.tpl_name.value = t.name; f.tpl_text.value = t.text;
+    $("#template-form-title").textContent = "Editar plantilla";
+    $("#template-cancel").hidden = false;
+    f.scrollIntoView({ behavior: "smooth", block: "center" }); f.tpl_name.focus();
+  }));
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+    // primer clic pide confirmación, el segundo borra
+    if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "¿Seguro? Borrar"; return; }
+    try { await api(`/api/templates/${b.dataset.del}`, { method: "DELETE" }); }
+    catch (err) { return banner(esc(err.message), "err"); }
+    if ($("#template-form").tpl_id.value === b.dataset.del) resetTemplateForm();
+    await loadTemplates(); renderTemplateManager();
+  }));
+}
+
+function resetTemplateForm() {
+  const f = $("#template-form");
+  f.reset(); f.tpl_id.value = "";
+  $("#template-form-title").textContent = "Nueva plantilla";
+  $("#template-cancel").hidden = true;
+}
+$("#template-cancel").onclick = resetTemplateForm;
+$("#template-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const body = JSON.stringify({ name: f.tpl_name.value, text: f.tpl_text.value });
+  try {
+    if (f.tpl_id.value) await api(`/api/templates/${f.tpl_id.value}`, { method: "PUT", body });
+    else await api("/api/templates", { method: "POST", body });
+  } catch (err) { return banner(esc(err.message), "err"); }
+  banner("Plantilla guardada ✓", "ok");
+  resetTemplateForm();
+  await loadTemplates(); renderTemplateManager();
+};
 
 // ---------- modo oscuro ----------
 const themeBtn = $("#theme-toggle");

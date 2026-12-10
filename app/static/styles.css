@@ -88,3 +88,12 @@ a { color: var(--accent); }
 button.secondary, button.small { color: var(--ink); }
 .theme-toggle { margin-left: auto; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: .35rem .8rem; font-size: .9rem; }
 .theme-toggle:hover { border-color: var(--line-strong); }
+
+/* plantillas de texto */
+.tpl-bar { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; margin: -.2rem 0 .6rem; }
+.tpl-chip { border: 1px dashed var(--line-strong); cursor: pointer; font: inherit; font-size: .8rem; }
+.tpl-chip:hover { border-color: var(--accent); color: var(--accent); }
+.tpl-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.tpl-text { margin-top: .35rem; white-space: pre-wrap; color: var(--muted); font-size: .9rem; }
+.tpl-form { margin-top: .8rem; }
+.tpl-form .actions { margin-top: .6rem; }

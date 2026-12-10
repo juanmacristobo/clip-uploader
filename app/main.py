@@ -61,6 +61,11 @@ class Reschedule(BaseModel):
     scheduled_at: str
 
 
+class TemplateIn(BaseModel):
+    name: str
+    text: str
+
+
 class SettingsIn(BaseModel):
     tiktok_mode: str | None = None
     youtube_shorts_tag: bool | None = None
@@ -297,6 +302,45 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(404, "La carpeta no existe.")
         _open_in_file_manager(folder)
         return {"ok": True, "folder": str(folder)}
+
+    # --- plantillas de texto ---
+    def clean_template(body: TemplateIn) -> tuple[str, str]:
+        name, text = body.name.strip(), body.text.strip()
+        if not name:
+            raise HTTPException(400, "Ponele un nombre a la plantilla.")
+        if len(name) > 60:
+            raise HTTPException(400, "El nombre de la plantilla supera 60 caracteres.")
+        if not text:
+            raise HTTPException(400, "La plantilla no tiene texto.")
+        if len(text) > max(TEXT_LIMITS.values()):
+            raise HTTPException(400, f"El texto de la plantilla supera {max(TEXT_LIMITS.values())} caracteres.")
+        return name, text
+
+    def template_or_404(template_id: int) -> dict:
+        tpl = db.get_template(template_id)
+        if not tpl:
+            raise HTTPException(404, "No existe esa plantilla.")
+        return tpl
+
+    @app.get("/api/templates")
+    async def list_templates():
+        return db.list_templates()
+
+    @app.post("/api/templates")
+    async def create_template(body: TemplateIn):
+        return db.get_template(db.create_template(*clean_template(body)))
+
+    @app.put("/api/templates/{template_id}")
+    async def update_template(template_id: int, body: TemplateIn):
+        template_or_404(template_id)
+        db.update_template(template_id, *clean_template(body))
+        return db.get_template(template_id)
+
+    @app.delete("/api/templates/{template_id}")
+    async def delete_template(template_id: int):
+        template_or_404(template_id)
+        db.delete_template(template_id)
+        return {"ok": True}
 
     # --- ajustes ---
     @app.get("/api/settings")
