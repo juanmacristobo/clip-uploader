@@ -333,4 +333,22 @@ $("#settings-form").addEventListener("change", async () => {
   const ok = $("#settings-saved"); ok.hidden = false; setTimeout(() => (ok.hidden = true), 1500);
 });
 
+// ---------- modo oscuro ----------
+const themeBtn = $("#theme-toggle");
+function paintThemeButton() {
+  const dark = document.documentElement.dataset.theme === "dark";
+  themeBtn.textContent = dark ? "☀ Modo claro" : "☾ Modo oscuro";
+}
+themeBtn.onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem("theme", next);
+  paintThemeButton();
+};
+// si nunca elegiste, sigue al sistema cuando lo cambiás
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
+  if (!localStorage.getItem("theme")) { document.documentElement.dataset.theme = e.matches ? "dark" : "light"; paintThemeButton(); }
+});
+paintThemeButton();
+
 route();
