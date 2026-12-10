@@ -1,0 +1,357 @@
+"""App web (FastAPI): la interfaz en http://localhost:8000 y su API.
+
+Para arrancar: `uv run app` (o `python -m app`).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+import webbrowser
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app import db as st
+from app.config import Settings, load_settings
+from app.db import Database, parse_iso
+from app.platforms.base import Platform, PlatformError
+from app.platforms.instagram import Instagram
+from app.platforms.tiktok import MODES as TIKTOK_MODES
+from app.platforms.tiktok import TikTok
+from app.platforms.youtube import YouTube
+from app.scheduler import Scheduler
+from app.service import PLATFORMS, Publisher
+from app.validate import ProbeError, validate_file
+
+log = logging.getLogger("clip-uploader")
+STATIC = Path(__file__).parent / "static"
+ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".webm"}
+TEXT_LIMITS = {"instagram": 2200, "youtube": 5000, "tiktok": 2200}
+
+
+class Target(BaseModel):
+    text: str = ""
+    title: str | None = None
+    privacy: str | None = None
+
+
+class NewPost(BaseModel):
+    upload_id: str
+    filename: str
+    base_text: str = ""
+    scheduled_at: str | None = None
+    targets: dict[str, Target] = Field(default_factory=dict)
+
+
+class Reschedule(BaseModel):
+    scheduled_at: str
+
+
+class SettingsIn(BaseModel):
+    tiktok_mode: str | None = None
+    youtube_shorts_tag: bool | None = None
+    delete_uploads_when_done: bool | None = None
+
+
+def build_platforms(settings: Settings, db: Database) -> dict[str, Platform]:
+    return {
+        "instagram": Instagram(settings, db),
+        "youtube": YouTube(settings, db),
+        "tiktok": TikTok(settings, db),
+    }
+
+
+def create_app(settings: Settings | None = None, db: Database | None = None,
+               platforms: dict[str, Platform] | None = None, start_scheduler: bool = True) -> FastAPI:
+    settings = settings or load_settings()
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    db = db or Database(settings.db_path)
+    platforms = platforms or build_platforms(settings, db)
+    publisher = Publisher(db, platforms)
+    scheduler = Scheduler(publisher)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if start_scheduler:
+            scheduler.start()
+        yield
+        await scheduler.stop()
+        for p in platforms.values():
+            await p.aclose()
+
+    app = FastAPI(title="Clip Uploader", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.platforms = platforms
+    app.state.publisher = publisher
+    app.state.scheduler = scheduler
+
+    def get_platform(name: str) -> Platform:
+        if name not in platforms:
+            raise HTTPException(404, "Red desconocida")
+        return platforms[name]
+
+    # --- interfaz ---
+    @app.get("/", include_in_schema=False)
+    async def index():
+        return FileResponse(STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    # --- estado general ---
+    @app.get("/api/status")
+    async def status():
+        accounts = {}
+        for name, p in platforms.items():
+            acc = db.get_account(name)
+            accounts[name] = {
+                "label": p.label,
+                "connected": bool(acc and acc.get("access_token")),
+                "status": (acc or {}).get("status") if acc else "desconectada",
+                "account_name": (acc or {}).get("account_name"),
+                "expires_at": (acc or {}).get("expires_at"),
+                "missing_credentials": p.missing_credentials(),
+                "redirect_uri": settings.redirect_uri(name),
+            }
+        tools = {
+            "ffprobe": bool(shutil.which(settings.ffprobe_path)),
+            "cloudflared": bool(shutil.which(settings.cloudflared_path)),
+        }
+        return {"accounts": accounts, "tools": tools, "settings": db.get_settings(),
+                "text_limits": TEXT_LIMITS}
+
+    # --- OAuth ---
+    @app.get("/auth/{name}/start", include_in_schema=False)
+    async def auth_start(name: str):
+        p = get_platform(name)
+        missing = p.missing_credentials()
+        if missing:
+            return HTMLResponse(_page(f"Faltan datos en el archivo .env: {', '.join(missing)}. "
+                                      "Completalos y reiniciá la app."), status_code=400)
+        state = secrets.token_urlsafe(24)
+        verifier = secrets.token_urlsafe(64)[:96] if p.uses_pkce else None
+        db.save_oauth_state(state, name, verifier)
+        return RedirectResponse(p.authorize_url(state, verifier))
+
+    @app.get("/auth/{name}/callback", include_in_schema=False)
+    async def auth_callback(name: str, request: Request):
+        p = get_platform(name)
+        q = request.query_params
+        if q.get("error"):
+            desc = q.get("error_description") or q.get("error_reason") or q.get("error")
+            return HTMLResponse(_page(f"{p.label} no autorizó la conexión: {desc}"), status_code=400)
+        saved = db.pop_oauth_state(q.get("state", ""), name)
+        if not saved:
+            return HTMLResponse(_page("El pedido de conexión venció o no es válido. Probá de nuevo."),
+                                status_code=400)
+        code = q.get("code")
+        if not code:
+            return HTMLResponse(_page(f"{p.label} no devolvió el código de autorización."), status_code=400)
+        try:
+            await p.exchange_code(code, saved.get("verifier"))
+        except PlatformError as exc:
+            return HTMLResponse(_page(f"No se pudo conectar {p.label}: {exc.message}"), status_code=400)
+        return RedirectResponse(f"/#cuentas?conectada={name}", status_code=303)
+
+    @app.post("/api/accounts/{name}/disconnect")
+    async def disconnect(name: str):
+        get_platform(name)
+        db.delete_account(name)
+        return {"ok": True}
+
+    # --- subir y validar ---
+    @app.post("/api/uploads")
+    async def upload(file: UploadFile = File(...)):
+        original = Path(file.filename or "video.mp4").name
+        ext = Path(original).suffix.lower()
+        if ext not in ALLOWED_EXT:
+            raise HTTPException(400, f"Tipo de archivo no soportado ({ext or 'sin extensión'}). "
+                                     "Usá MP4, MOV o WebM.")
+        upload_id = f"{uuid.uuid4().hex}{ext}"
+        dest = settings.uploads_dir / upload_id
+        with open(dest, "wb") as out:
+            while chunk := await file.read(4 * 1024 * 1024):
+                out.write(chunk)
+        try:
+            validation = await asyncio.to_thread(validate_file, dest, settings.ffprobe_path)
+        except ProbeError as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, str(exc)) from exc
+        return {"upload_id": upload_id, "filename": original, "validation": validation}
+
+    def upload_path(upload_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}\.[a-z0-9]{2,5}", upload_id):
+            raise HTTPException(400, "Archivo inválido.")
+        path = settings.uploads_dir / upload_id
+        if not path.exists():
+            raise HTTPException(404, "No encuentro el archivo subido. Volvé a elegirlo.")
+        return path
+
+    # --- publicaciones ---
+    def post_view(post: dict) -> dict:
+        post = dict(post)
+        post["jobs"] = db.jobs_for_post(post["id"])
+        return post
+
+    @app.post("/api/posts")
+    async def create_post(body: NewPost):
+        path = upload_path(body.upload_id)
+        if not body.targets:
+            raise HTTPException(400, "Elegí al menos una red.")
+        for name, t in body.targets.items():
+            if name not in PLATFORMS:
+                raise HTTPException(400, f"Red desconocida: {name}")
+            if len(t.text) > TEXT_LIMITS[name]:
+                raise HTTPException(400, f"El texto para {platforms[name].label} supera "
+                                         f"{TEXT_LIMITS[name]} caracteres.")
+            if name == "youtube":
+                if t.title and len(t.title) > 100:
+                    raise HTTPException(400, "El título de YouTube supera 100 caracteres.")
+                if t.privacy and t.privacy not in ("public", "unlisted", "private"):
+                    raise HTTPException(400, "Visibilidad de YouTube inválida.")
+        when = _parse_when(body.scheduled_at)
+        validation = await asyncio.to_thread(validate_file, path, settings.ffprobe_path)
+        post_id = publisher.create_post(
+            path=str(path), filename=body.filename, base_text=body.base_text, validation=validation,
+            targets={k: v.model_dump() for k, v in body.targets.items()}, scheduled_at=when)
+        publisher.start_pending(post_id)
+        return post_view(db.get_post(post_id))
+
+    @app.get("/api/posts")
+    async def list_posts(filter: str = "todas"):
+        posts = [post_view(p) for p in db.list_posts()]
+        if filter == "error":
+            posts = [p for p in posts if any(j["status"] == st.ERROR for j in p["jobs"])]
+        elif filter == "programadas":
+            posts = [p for p in posts if any(j["status"] == st.PROGRAMADO for j in p["jobs"])]
+        return posts
+
+    @app.get("/api/posts/{post_id}")
+    async def get_post(post_id: int):
+        post = db.get_post(post_id)
+        if not post:
+            raise HTTPException(404, "No existe esa publicación.")
+        return post_view(post)
+
+    @app.post("/api/posts/{post_id}/retry")
+    async def retry(post_id: int):
+        if not db.get_post(post_id):
+            raise HTTPException(404, "No existe esa publicación.")
+        return {"retried": publisher.retry(post_id)}
+
+    def job_or_404(job_id: int) -> dict:
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "No existe ese trabajo.")
+        return job
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    async def cancel(job_id: int):
+        job_or_404(job_id)
+        try:
+            publisher.cancel(job_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return db.get_job(job_id)
+
+    @app.post("/api/jobs/{job_id}/reschedule")
+    async def reschedule(job_id: int, body: Reschedule):
+        job_or_404(job_id)
+        when = _parse_when(body.scheduled_at)
+        if not when:
+            raise HTTPException(400, "Falta la fecha.")
+        try:
+            publisher.reschedule(job_id, when)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return db.get_job(job_id)
+
+    @app.post("/api/jobs/{job_id}/confirm")
+    async def confirm(job_id: int):
+        job_or_404(job_id)
+        try:
+            publisher.confirm_manual(job_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return db.get_job(job_id)
+
+    @app.post("/api/jobs/{job_id}/open-folder")
+    async def open_folder(job_id: int):
+        job = job_or_404(job_id)
+        folder = settings.manual_dir / f"publicacion-{job['post_id']}"
+        if not folder.exists():
+            raise HTTPException(404, "La carpeta no existe.")
+        _open_in_file_manager(folder)
+        return {"ok": True, "folder": str(folder)}
+
+    # --- ajustes ---
+    @app.get("/api/settings")
+    async def get_settings():
+        return db.get_settings()
+
+    @app.put("/api/settings")
+    async def put_settings(body: SettingsIn):
+        data = body.model_dump(exclude_none=True)
+        if "tiktok_mode" in data and data["tiktok_mode"] not in TIKTOK_MODES:
+            raise HTTPException(400, "Modo de TikTok inválido.")
+        for k, v in data.items():
+            db.set_setting(k, v)
+        return db.get_settings()
+
+    return app
+
+
+def _parse_when(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = parse_iso(value)
+    except ValueError as exc:
+        raise HTTPException(400, "Fecha inválida.") from exc
+    return dt
+
+
+def _open_in_file_manager(folder: Path) -> None:
+    if sys.platform.startswith("win"):
+        os.startfile(folder)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(folder)])
+    else:
+        subprocess.Popen(["xdg-open", str(folder)])
+
+
+def _page(message: str) -> str:
+    from html import escape
+    return (
+        "<!doctype html><meta charset='utf-8'><title>Clip Uploader</title>"
+        "<body style='font-family:system-ui;max-width:40rem;margin:4rem auto;line-height:1.5'>"
+        f"<h2>Algo salió mal</h2><p>{escape(message)}</p><p><a href='/#cuentas'>Volver a Cuentas</a></p>"
+    )
+
+
+def run() -> None:
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    settings = load_settings()
+    url = settings.base_url
+    print(f"\n  Clip Uploader corriendo en {url}  (cerrá esta ventana o Ctrl+C para apagarla)\n")
+    if not os.environ.get("NO_BROWSER"):
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_app(settings), host="127.0.0.1", port=settings.port, log_level="info")
+
+

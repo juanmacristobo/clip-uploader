@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clip Uploader</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎬</text></svg>">
+</head>
+<body>
+  <header>
+    <h1>Clip Uploader</h1>
+    <nav>
+      <a href="#nueva" data-tab="nueva">Nueva publicación</a>
+      <a href="#historial" data-tab="historial">Historial</a>
+      <a href="#cuentas" data-tab="cuentas">Cuentas</a>
+      <a href="#ajustes" data-tab="ajustes">Ajustes</a>
+    </nav>
+  </header>
+
+  <main>
+    <div id="banner" class="banner" hidden></div>
+
+    <!-- NUEVA PUBLICACIÓN -->
+    <section id="tab-nueva" class="tab">
+      <div id="drop" class="drop">
+        <input type="file" id="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.m4v,.webm" hidden>
+        <p><strong>Arrastrá el clip acá</strong> o <button type="button" id="pick" class="link">elegí un archivo</button></p>
+        <p class="muted">MP4 o MOV, vertical 9:16, hasta 3 minutos para que entre en las tres redes.</p>
+        <progress id="upload-progress" max="100" value="0" hidden></progress>
+      </div>
+
+      <form id="compose" hidden>
+        <div class="file-summary" id="file-summary"></div>
+
+        <h2>Redes</h2>
+        <div id="targets" class="targets"></div>
+
+        <h2>Texto</h2>
+        <label class="field">
+          <span>Texto base <small class="counter" data-for="base"></small></span>
+          <textarea id="base-text" rows="4" placeholder="Lo que querés decir. Se copia a cada red hasta que la edites."></textarea>
+        </label>
+        <div id="per-network"></div>
+
+        <h2>¿Cuándo?</h2>
+        <div class="when">
+          <label><input type="radio" name="when" value="now" checked> Ahora</label>
+          <label><input type="radio" name="when" value="later"> Programar</label>
+          <input type="datetime-local" id="when-at" disabled>
+        </div>
+        <p class="muted" id="when-help">YouTube usa su propia programación. Instagram y TikTok salen a esa hora si la app está abierta; si no, apenas la abras.</p>
+
+        <div class="actions">
+          <button type="submit" id="publish" class="primary">Publicar</button>
+          <button type="button" id="restart" class="secondary">Empezar de nuevo</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- HISTORIAL -->
+    <section id="tab-historial" class="tab" hidden>
+      <div class="filters">
+        <label><input type="radio" name="filter" value="todas" checked> Todas</label>
+        <label><input type="radio" name="filter" value="error"> Con error</label>
+        <label><input type="radio" name="filter" value="programadas"> Programadas</label>
+      </div>
+      <div id="history"></div>
+    </section>
+
+    <!-- DETALLE -->
+    <section id="tab-detalle" class="tab" hidden>
+      <p><a href="#historial">← Volver al historial</a></p>
+      <div id="detail"></div>
+    </section>
+
+    <!-- CUENTAS -->
+    <section id="tab-cuentas" class="tab" hidden>
+      <div id="accounts" class="cards"></div>
+    </section>
+
+    <!-- AJUSTES -->
+    <section id="tab-ajustes" class="tab" hidden>
+      <form id="settings-form">
+        <h2>TikTok</h2>
+        <label class="option"><input type="radio" name="tiktok_mode" value="borrador">
+          <span><strong>Borrador</strong> (recomendado): el video llega a tu bandeja de TikTok y lo publicás desde el celular.</span></label>
+        <label class="option"><input type="radio" name="tiktok_mode" value="manual">
+          <span><strong>Manual</strong>: la app no llama a TikTok. Te deja el video y el texto listos y abre tiktok.com/upload.</span></label>
+        <label class="option"><input type="radio" name="tiktok_mode" value="directo">
+          <span><strong>Directo</strong> (avanzado): publica solo, pero sin auditoría queda privado (solo vos lo ves). Hay que reconectar TikTok al activarlo.</span></label>
+
+        <h2>YouTube</h2>
+        <label class="option"><input type="checkbox" name="youtube_shorts_tag">
+          <span>Agregar <code>#Shorts</code> a la descripción si no está.</span></label>
+
+        <h2>Archivos</h2>
+        <label class="option"><input type="checkbox" name="delete_uploads_when_done">
+          <span>Borrar el video de <code>data/uploads</code> cuando todas las redes terminaron bien.</span></label>
+        <p class="muted" id="settings-saved" hidden>Guardado ✓</p>
+      </form>
+
+      <h2>Herramientas</h2>
+      <ul id="tools"></ul>
+    </section>
+  </main>
+
+  <template id="tpl-job">
+    <div class="job">
+      <div class="job-head"><span class="net"></span><span class="badge"></span></div>
+      <div class="job-body"></div>
+    </div>
+  </template>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

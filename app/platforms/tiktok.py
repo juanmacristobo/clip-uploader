@@ -1,0 +1,250 @@
+"""TikTok con la Content Posting API, en el sandbox (app registrada como Desktop, con PKCE).
+
+Tres modos (se eligen en Ajustes):
+1. **borrador** (por defecto): sube el video a la bandeja de TikTok (`inbox/video/init` + FILE_UPLOAD en
+   partes). Lo terminás de publicar desde la app del celular.
+2. **manual**: no llama a TikTok. Copia el video y el texto a una carpeta (`data/para-tiktok/`) y el
+   trabajo queda en `listo_para_subir`. Desde la interfaz copiás el texto y abrís tiktok.com/upload.
+3. **directo** (avanzado): publica directo. Sin auditoría, TikTok solo permite privacidad SELF_ONLY
+   (solo vos lo ves).
+
+PKCE (qué es): en vez de confiar solo en el "secreto" de la app, la app inventa un texto aleatorio
+(verificador), manda su huella SHA-256 al pedir permiso y el verificador original al canjear el código.
+En apps Desktop, TikTok pide la huella en hexadecimal.
+"""
+from __future__ import annotations
+
+import hashlib
+import shutil
+import time
+from pathlib import Path
+from urllib.parse import urlencode
+
+import httpx
+
+from app import db as states
+from app.platforms.base import Platform, PlatformError, PublishResult, StatusCallback, api_error_message
+
+AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
+API = "https://open.tiktokapis.com/v2"
+TOKEN_URL = f"{API}/oauth/token/"
+MB = 1024 * 1024
+MIN_CHUNK = 5 * MB
+CHUNK_SIZE = 10 * MB
+MODES = ("borrador", "manual", "directo")
+
+
+def pkce_challenge(verifier: str) -> str:
+    return hashlib.sha256(verifier.encode("ascii")).hexdigest()
+
+
+def chunk_plan(size: int, chunk_size: int = CHUNK_SIZE) -> tuple[int, int]:
+    """Devuelve (chunk_size, total_chunk_count) según las reglas de TikTok.
+
+    - Menos de 5 MB: va entero, en una sola parte.
+    - Si no, partes de `chunk_size` (entre 5 y 64 MB); la última se queda con el resto
+      (puede llegar hasta 128 MB), por eso se redondea hacia abajo.
+    """
+    if size < MIN_CHUNK:
+        return size, 1
+    chunk_size = min(chunk_size, size)
+    return chunk_size, max(1, size // chunk_size)
+
+
+def chunk_ranges(size: int, chunk_size: int, count: int) -> list[tuple[int, int]]:
+    ranges = []
+    for i in range(count):
+        start = i * chunk_size
+        end = size - 1 if i == count - 1 else start + chunk_size - 1
+        ranges.append((start, end))
+    return ranges
+
+
+class TikTok(Platform):
+    name = "tiktok"
+    label = "TikTok"
+    uses_pkce = True
+    poll_interval = 10.0
+    max_wait = 15 * 60.0
+
+    def mode(self) -> str:
+        mode = self.db.get_settings().get("tiktok_mode", "borrador")
+        return mode if mode in MODES else "borrador"
+
+    # --- OAuth ---
+    def scopes(self) -> list[str]:
+        scopes = ["user.info.basic", "video.upload"]
+        if self.mode() == "directo":
+            scopes.append("video.publish")
+        return scopes
+
+    def authorize_url(self, state: str, verifier: str | None = None) -> str:
+        assert verifier, "TikTok necesita PKCE"
+        params = {
+            "client_key": self.settings.tiktok_client_key,
+            "scope": ",".join(self.scopes()),
+            "response_type": "code",
+            "redirect_uri": self.settings.redirect_uri(self.name),
+            "state": state,
+            "code_challenge": pkce_challenge(verifier),
+            "code_challenge_method": "S256",
+        }
+        return f"{AUTH_URL}?{urlencode(params)}"
+
+    async def _token_request(self, data: dict) -> dict:
+        resp = await self.http.post(TOKEN_URL, data={
+            "client_key": self.settings.tiktok_client_key,
+            "client_secret": self.settings.tiktok_client_secret,
+            **data,
+        }, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        body = resp.json() if resp.content else {}
+        if resp.status_code >= 400 or "access_token" not in body:
+            raise PlatformError(api_error_message(resp, self.label))
+        return body
+
+    def _token_fields(self, tok: dict) -> dict:
+        return {
+            "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token"),
+            "expires_at": self.expires_in(tok.get("expires_in")),
+            "refresh_expires_at": self.expires_in(tok.get("refresh_expires_in")),
+            "extra": {"scope": tok.get("scope", "")},
+        }
+
+    async def exchange_code(self, code: str, verifier: str | None = None) -> dict:
+        tok = await self._token_request({
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": self.settings.redirect_uri(self.name),
+            "code_verifier": verifier or "",
+        })
+        fields = self._token_fields(tok)
+        fields["account_id"] = tok.get("open_id")
+        fields["status"] = "conectada"
+        resp = await self.http.get(f"{API}/user/info/", params={"fields": "open_id,display_name"},
+                                   headers={"Authorization": f"Bearer {tok['access_token']}"})
+        if resp.status_code < 400:
+            user = (resp.json().get("data") or {}).get("user") or {}
+            fields["account_name"] = user.get("display_name")
+        self.db.save_account(self.name, **fields)
+        return fields
+
+    async def refresh(self, account: dict) -> dict:
+        if not account.get("refresh_token"):
+            raise PlatformError("no hay refresh token guardado")
+        tok = await self._token_request({"grant_type": "refresh_token",
+                                         "refresh_token": account["refresh_token"]})
+        return self._token_fields(tok)
+
+    # --- llamadas a la API ---
+    async def _api(self, path: str, token: str, payload: dict) -> dict:
+        resp = await self.http.post(f"{API}{path}", json=payload, headers={
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8"})
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        err = body.get("error") or {}
+        code = err.get("code", "ok" if resp.status_code < 400 else "error")
+        if resp.status_code >= 400 or code != "ok":
+            msg = f"TikTok: {err.get('message') or code} ({code}, HTTP {resp.status_code})"
+            expired = code in ("access_token_invalid", "scope_not_authorized", "token_not_authorized_for_specified_url") \
+                or resp.status_code == 401
+            if code == "access_token_invalid" or resp.status_code == 401:
+                self.mark_expired()
+                msg += " — reconectá TikTok y tocá Reintentar."
+            elif code == "scope_not_authorized":
+                msg += " — falta un permiso: reconectá TikTok (y revisá los scopes de la app)."
+            elif code == "spam_risk_too_many_pending_share":
+                msg += " — tenés demasiados borradores pendientes en TikTok (máx. 5 por día)."
+            raise PlatformError(msg, token_expired=expired)
+        return body.get("data") or {}
+
+    async def _upload_chunks(self, upload_url: str, path: Path, chunk_size: int, count: int) -> None:
+        size = path.stat().st_size
+        ctype = "video/quicktime" if path.suffix.lower() == ".mov" else (
+            "video/webm" if path.suffix.lower() == ".webm" else "video/mp4")
+        with open(path, "rb") as fh:
+            for start, end in chunk_ranges(size, chunk_size, count):
+                fh.seek(start)
+                data = fh.read(end - start + 1)
+                resp = await self.http.put(upload_url, content=data, headers={
+                    "Content-Type": ctype, "Content-Length": str(len(data)),
+                    "Content-Range": f"bytes {start}-{end}/{size}"})
+                if resp.status_code not in (200, 201, 206):
+                    raise PlatformError(api_error_message(resp, self.label) + " (al subir el video)")
+
+    async def _wait_status(self, token: str, publish_id: str, done: set[str]) -> dict:
+        deadline = time.monotonic() + self.max_wait
+        while True:
+            data = await self._api("/post/publish/status/fetch/", token, {"publish_id": publish_id})
+            status = data.get("status")
+            if status in done:
+                return data
+            if status == "FAILED":
+                raise PlatformError(f"TikTok rechazó el video: {data.get('fail_reason') or 'sin motivo'}")
+            if time.monotonic() >= deadline:
+                raise PlatformError(f"TikTok sigue procesando el video ({status}). Revisá la app de TikTok.")
+            await self.sleep(self.poll_interval)
+
+    # --- publicación ---
+    async def publish(self, job: dict, post: dict, on_status: StatusCallback) -> PublishResult:
+        mode = self.mode()
+        if mode == "manual":
+            return self.prepare_manual(job, post)
+        token = await self.ensure_token()
+        path = Path(post["path"])
+        size = path.stat().st_size
+        chunk_size, count = chunk_plan(size)
+        source_info = {"source": "FILE_UPLOAD", "video_size": size,
+                       "chunk_size": chunk_size, "total_chunk_count": count}
+
+        if mode == "directo":
+            creator = await self._api("/post/publish/creator_info/query/", token, {})
+            options = creator.get("privacy_level_options") or []
+            if options and "SELF_ONLY" not in options:
+                raise PlatformError("TikTok no ofrece la privacidad SELF_ONLY para esta cuenta.")
+            max_sec = creator.get("max_video_post_duration_sec")
+            duration = (post.get("validation") or {}).get("info", {}).get("duration") or 0
+            if max_sec and duration > max_sec:
+                raise PlatformError(f"El video dura más que el máximo de tu cuenta ({max_sec} s).")
+            data = await self._api("/post/publish/video/init/", token, {
+                "post_info": {
+                    "title": job.get("text") or "",
+                    "privacy_level": "SELF_ONLY",  # sin auditoría es la única permitida
+                    "disable_duet": False, "disable_comment": False, "disable_stitch": False,
+                },
+                "source_info": source_info,
+            })
+            done = {"PUBLISH_COMPLETE"}
+        else:
+            data = await self._api("/post/publish/inbox/video/init/", token, {"source_info": source_info})
+            done = {"SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"}
+
+        publish_id = data["publish_id"]
+        await self._upload_chunks(data["upload_url"], path, chunk_size, count)
+        await on_status(states.PROCESANDO)
+        result = await self._wait_status(token, publish_id, done)
+
+        if mode == "directo":
+            ids = result.get("publicaly_available_post_id") or []
+            account = self.db.get_account(self.name) or {}
+            url = None
+            if ids and account.get("account_name"):
+                url = f"https://www.tiktok.com/@{account['account_name']}/video/{ids[0]}"
+            return PublishResult(states.PUBLICADO, url=url, external_id=publish_id,
+                                 note="Publicado como privado (SELF_ONLY): solo vos lo ves.")
+        return PublishResult(states.BORRADOR_ENVIADO, external_id=publish_id,
+                             note="Abrí TikTok en el celular: el video está en tus notificaciones/bandeja "
+                                  "para terminar de publicarlo.")
+
+    def prepare_manual(self, job: dict, post: dict) -> PublishResult:
+        src = Path(post["path"])
+        folder = self.settings.manual_dir / f"publicacion-{post['id']}"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / post["filename"]
+        if not dest.exists():
+            shutil.copy2(src, dest)
+        (folder / "texto.txt").write_text(job.get("text") or "", encoding="utf-8")
+        return PublishResult(states.LISTO_PARA_SUBIR, url="https://www.tiktok.com/upload",
+                             note=f"Video y texto listos en {folder}")

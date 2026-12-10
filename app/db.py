@@ -1,0 +1,253 @@
+"""Base de datos SQLite: cuentas, publicaciones (posts), trabajos por red (jobs) y ajustes."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts (
+    platform TEXT PRIMARY KEY,
+    access_token TEXT,
+    refresh_token TEXT,
+    expires_at TEXT,
+    refresh_expires_at TEXT,
+    account_id TEXT,
+    account_name TEXT,
+    status TEXT NOT NULL DEFAULT 'conectada',
+    extra TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    path TEXT NOT NULL,
+    base_text TEXT NOT NULL DEFAULT '',
+    scheduled_at TEXT,
+    validation TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id INTEGER NOT NULL REFERENCES posts(id),
+    platform TEXT NOT NULL,
+    status TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    title TEXT,
+    privacy TEXT,
+    scheduled_at TEXT,
+    late INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    note TEXT,
+    url TEXT,
+    external_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    verifier TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "tiktok_mode": "borrador",  # borrador | manual | directo
+    "youtube_shorts_tag": True,
+    "delete_uploads_when_done": False,
+}
+
+# Estados de un trabajo
+PENDIENTE = "pendiente"
+PROGRAMADO = "programado"
+SUBIENDO = "subiendo"
+PROCESANDO = "procesando"
+PUBLICADO = "publicado"
+BORRADOR_ENVIADO = "borrador_enviado"
+LISTO_PARA_SUBIR = "listo_para_subir"
+ERROR = "error"
+CANCELADO = "cancelado"
+
+FINAL_STATES = {PUBLICADO, BORRADOR_ENVIADO, LISTO_PARA_SUBIR, ERROR, CANCELADO}
+RUNNABLE_STATES = {PENDIENTE, PROGRAMADO, ERROR}
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+class Database:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    # --- helpers ---
+    def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            self._conn.commit()
+            return cur
+
+    def one(self, sql: str, params: tuple | dict = ()) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return dict(row) if row else None
+
+    def all(self, sql: str, params: tuple | dict = ()) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # --- settings ---
+    def get_settings(self) -> dict[str, Any]:
+        out = dict(DEFAULT_SETTINGS)
+        for row in self.all("SELECT key, value FROM settings"):
+            out[row["key"]] = json.loads(row["value"])
+        return out
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.execute(
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value)),
+        )
+
+    # --- accounts ---
+    def get_account(self, platform: str) -> dict | None:
+        acc = self.one("SELECT * FROM accounts WHERE platform = ?", (platform,))
+        if acc:
+            acc["extra"] = json.loads(acc["extra"] or "{}")
+        return acc
+
+    def save_account(self, platform: str, **fields: Any) -> None:
+        current = self.get_account(platform) or {"platform": platform, "extra": {}}
+        if "extra" in fields:
+            merged = dict(current.get("extra") or {})
+            merged.update(fields.pop("extra") or {})
+            fields["extra"] = merged
+        current.update(fields)
+        current["updated_at"] = iso(now_utc())
+        cols = [
+            "platform", "access_token", "refresh_token", "expires_at", "refresh_expires_at",
+            "account_id", "account_name", "status", "extra", "updated_at",
+        ]
+        values = [current.get(c) for c in cols]
+        values[cols.index("extra")] = json.dumps(current.get("extra") or {})
+        values[cols.index("status")] = current.get("status") or "conectada"
+        self.execute(
+            f"INSERT OR REPLACE INTO accounts({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+            tuple(values),
+        )
+
+    def delete_account(self, platform: str) -> None:
+        self.execute("DELETE FROM accounts WHERE platform = ?", (platform,))
+
+    # --- oauth state ---
+    def save_oauth_state(self, state: str, platform: str, verifier: str | None) -> None:
+        self.execute(
+            "INSERT INTO oauth_states(state, platform, verifier, created_at) VALUES (?, ?, ?, ?)",
+            (state, platform, verifier, iso(now_utc())),
+        )
+
+    def pop_oauth_state(self, state: str, platform: str) -> dict | None:
+        row = self.one("SELECT * FROM oauth_states WHERE state = ? AND platform = ?", (state, platform))
+        if row:
+            self.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+        return row
+
+    # --- posts & jobs ---
+    def create_post(self, filename: str, path: str, base_text: str,
+                    scheduled_at: str | None, validation: dict) -> int:
+        cur = self.execute(
+            "INSERT INTO posts(created_at, filename, path, base_text, scheduled_at, validation) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (iso(now_utc()), filename, path, base_text, scheduled_at, json.dumps(validation)),
+        )
+        return int(cur.lastrowid)
+
+    def get_post(self, post_id: int) -> dict | None:
+        post = self.one("SELECT * FROM posts WHERE id = ?", (post_id,))
+        if post:
+            post["validation"] = json.loads(post["validation"] or "{}")
+        return post
+
+    def list_posts(self) -> list[dict]:
+        posts = self.all("SELECT * FROM posts ORDER BY created_at DESC, id DESC")
+        for p in posts:
+            p["validation"] = json.loads(p["validation"] or "{}")
+        return posts
+
+    def create_job(self, post_id: int, platform: str, status: str, text: str,
+                   title: str | None = None, privacy: str | None = None,
+                   scheduled_at: str | None = None) -> int:
+        cur = self.execute(
+            "INSERT INTO jobs(post_id, platform, status, text, title, privacy, scheduled_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (post_id, platform, status, text, title, privacy, scheduled_at, iso(now_utc())),
+        )
+        return int(cur.lastrowid)
+
+    def get_job(self, job_id: int) -> dict | None:
+        return self.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+
+    def jobs_for_post(self, post_id: int) -> list[dict]:
+        return self.all("SELECT * FROM jobs WHERE post_id = ? ORDER BY id", (post_id,))
+
+    def update_job(self, job_id: int, **fields: Any) -> None:
+        fields["updated_at"] = iso(now_utc())
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*fields.values(), job_id))
+
+    def claim_job(self, job_id: int, allowed: set[str] = RUNNABLE_STATES) -> bool:
+        """Marca un trabajo como 'subiendo' solo si nadie lo tomó antes (evita ejecutarlo dos veces)."""
+        placeholders = ", ".join("?" * len(allowed))
+        cur = self.execute(
+            f"UPDATE jobs SET status = ?, error = NULL, started_at = ?, attempts = attempts + 1, "
+            f"updated_at = ? WHERE id = ? AND status IN ({placeholders})",
+            (SUBIENDO, iso(now_utc()), iso(now_utc()), job_id, *sorted(allowed)),
+        )
+        return cur.rowcount == 1
+
+    def due_jobs(self, now: datetime) -> list[dict]:
+        rows = self.all("SELECT * FROM jobs WHERE status = ?", (PROGRAMADO,))
+        return [r for r in rows if (parse_iso(r["scheduled_at"]) or now) <= now]
+
+    def interrupted_jobs(self) -> list[dict]:
+        return self.all("SELECT * FROM jobs WHERE status IN (?, ?)", (SUBIENDO, PROCESANDO))

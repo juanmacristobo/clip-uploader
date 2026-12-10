@@ -1,0 +1,260 @@
+"""Túnel temporal para que Instagram pueda descargar el video.
+
+Paso a paso (qué es cada pieza):
+- **Mini servidor de un solo archivo:** un servidor HTTP chiquito, en un puerto aleatorio de tu PC
+  (nunca el 8000 de la app), que sirve UN archivo en la ruta `/m/<token>.mp4`. El token es aleatorio y
+  largo, así que nadie puede adivinar la dirección. Cualquier otra ruta, o un token incorrecto, da 404.
+- **cloudflared:** el programa de Cloudflare que crea un "túnel rápido": una dirección pública
+  `https://<algo>.trycloudflare.com` que reenvía a ese mini servidor. Es gratis y no pide cuenta.
+- **Cierre:** al salir del bloque `async with`, o a los 15 minutos como máximo, se apaga cloudflared,
+  se apaga el mini servidor y el token deja de valer.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import secrets
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import AsyncIterator, Callable
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+MAX_LIFETIME_SECONDS = 15 * 60
+URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+CHUNK = 256 * 1024
+
+
+class TunnelError(Exception):
+    pass
+
+
+class OneFileServer:
+    """Servidor HTTP local que expone un único archivo bajo un token aleatorio."""
+
+    def __init__(self, file_path: Path, host: str = "127.0.0.1", port: int = 0):
+        self.file_path = Path(file_path)
+        self.token: str | None = secrets.token_urlsafe(32)
+        self.suffix = self.file_path.suffix.lower() or ".mp4"
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # silencioso
+                log.debug("tunnel-server: " + fmt, *args)
+
+            def _not_found(self):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def _serve(self, with_body: bool):
+                if server.token is None or self.path.split("?", 1)[0] != server.path:
+                    return self._not_found()
+                size = server.file_path.stat().st_size
+                start, end = 0, size - 1
+                rng = self.headers.get("Range")
+                status = 200
+                if rng:
+                    m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+                    if m and (m.group(1) or m.group(2)):
+                        if m.group(1):
+                            start = int(m.group(1))
+                            end = int(m.group(2)) if m.group(2) else size - 1
+                        else:
+                            start = max(0, size - int(m.group(2)))
+                        end = min(end, size - 1)
+                        if start > end:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        status = 206
+                length = end - start + 1
+                self.send_response(status)
+                ctype = "video/quicktime" if server.suffix == ".mov" else "video/mp4"
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if not with_body:
+                    return
+                with open(server.file_path, "rb") as fh:
+                    fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        data = fh.read(min(CHUNK, remaining))
+                        if not data:
+                            break
+                        try:
+                            self.wfile.write(data)
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                        remaining -= len(data)
+
+            def do_GET(self):
+                self._serve(True)
+
+            def do_HEAD(self):
+                self._serve(False)
+
+            def _reject(self):
+                self._not_found()
+
+            do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _reject
+
+        self.httpd = ThreadingHTTPServer((host, port), Handler)
+        self.httpd.daemon_threads = True
+        self._thread: threading.Thread | None = None
+
+    @property
+    def path(self) -> str:
+        return f"/m/{self.token}{self.suffix}"
+
+    @property
+    def port(self) -> int:
+        return self.httpd.server_address[1]
+
+    @property
+    def local_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.token = None  # el token deja de valer aunque quede algún pedido en vuelo
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:  # pragma: no cover
+            pass
+
+
+class CloudflaredProcess:
+    """Arranca `cloudflared tunnel --url ...` y lee de su salida la dirección pública."""
+
+    def __init__(self, binary: str, local_url: str):
+        self.binary = binary
+        self.local_url = local_url
+        self.proc: subprocess.Popen | None = None
+        self.public_url: str | None = None
+        self._found = threading.Event()
+        self._lines: list[str] = []
+
+    def start(self, timeout: float = 45) -> str:
+        flags = 0
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            flags = subprocess.CREATE_NO_WINDOW  # Windows: sin ventana de consola
+        try:
+            self.proc = subprocess.Popen(
+                [self.binary, "tunnel", "--no-autoupdate", "--url", self.local_url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", creationflags=flags,
+            )
+        except FileNotFoundError as exc:
+            raise TunnelError(
+                "No encontré cloudflared. Instalalo (tarea T4) o poné la ruta en CLOUDFLARED_PATH del .env."
+            ) from exc
+        threading.Thread(target=self._read, daemon=True).start()
+        if not self._found.wait(timeout):
+            self.stop()
+            tail = " | ".join(self._lines[-5:])
+            raise TunnelError(f"cloudflared no devolvió una dirección pública a tiempo. {tail}")
+        assert self.public_url
+        return self.public_url
+
+    def _read(self) -> None:
+        assert self.proc and self.proc.stderr
+        for line in self.proc.stderr:  # se sigue leyendo para que el proceso no se trabe
+            self._lines.append(line.strip())
+            del self._lines[:-50]
+            if not self._found.is_set():
+                m = URL_RE.search(line)
+                if m:
+                    self.public_url = m.group(0)
+                    self._found.set()
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # pragma: no cover
+                self.proc.kill()
+
+
+class Tunnel:
+    """Une el mini servidor y cloudflared. Se usa con `open_tunnel(...)`."""
+
+    def __init__(self, file_path: Path, cloudflared: str = "cloudflared",
+                 max_lifetime: float = MAX_LIFETIME_SECONDS):
+        self.server = OneFileServer(file_path)
+        self.cloudflared = CloudflaredProcess(cloudflared, self.server.local_url)
+        self.max_lifetime = max_lifetime
+        self.public_url: str | None = None
+        self.closed = False
+        self._timer: threading.Timer | None = None
+
+    def open(self) -> str:
+        self.server.start()
+        try:
+            base = self.cloudflared.start()
+        except Exception:
+            self.server.stop()
+            raise
+        self.public_url = base + self.server.path
+        self._timer = threading.Timer(self.max_lifetime, self.close)
+        self._timer.daemon = True
+        self._timer.start()
+        return self.public_url
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self._timer:
+            self._timer.cancel()
+        self.cloudflared.stop()
+        self.server.stop()
+
+
+async def wait_until_reachable(url: str, timeout: float = 60) -> None:
+    """Los túneles rápidos tardan unos segundos en responder: esperamos a que la URL dé 200."""
+    deadline = time.monotonic() + timeout
+    last = ""
+    async with httpx.AsyncClient(timeout=10) as client:
+        while time.monotonic() < deadline:
+            try:
+                r = await client.head(url)
+                if r.status_code == 200:
+                    return
+                last = f"HTTP {r.status_code}"
+            except httpx.HTTPError as exc:
+                last = str(exc) or exc.__class__.__name__
+            await asyncio.sleep(2)
+    raise TunnelError(f"El túnel no respondió a tiempo ({last}).")
+
+
+@asynccontextmanager
+async def open_tunnel(file_path: Path, cloudflared: str = "cloudflared") -> AsyncIterator[str]:
+    tunnel = Tunnel(file_path, cloudflared)
+    url = await asyncio.to_thread(tunnel.open)
+    try:
+        await wait_until_reachable(url)
+        yield url
+    finally:
+        await asyncio.to_thread(tunnel.close)
+
+
+TunnelFactory = Callable[[Path], "AsyncIterator[str]"]

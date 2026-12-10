@@ -1,0 +1,336 @@
+// Clip Uploader — interfaz (JS simple, sin build)
+const NETS = {
+  instagram: { label: "Instagram (Reel)", short: "IG" },
+  youtube: { label: "YouTube (Short)", short: "YT" },
+  tiktok: { label: "TikTok", short: "TT" },
+};
+const STATUS_LABEL = {
+  pendiente: "Pendiente", programado: "Programado", subiendo: "Subiendo…", procesando: "Procesando…",
+  publicado: "Publicado", borrador_enviado: "Borrador enviado", listo_para_subir: "Listo para subir",
+  error: "Error", cancelado: "Cancelado",
+};
+const ACTIVE = new Set(["pendiente", "subiendo", "procesando"]);
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" }) : "";
+
+let state = { status: null, upload: null, edited: {}, refreshTimer: null };
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.detail || `Error ${res.status}`);
+  return body;
+}
+
+function banner(msg, kind = "") {
+  const b = $("#banner");
+  if (!msg) { b.hidden = true; return; }
+  b.className = "banner " + kind; b.innerHTML = msg; b.hidden = false;
+}
+
+// ---------- navegación ----------
+function route() {
+  clearInterval(state.refreshTimer);
+  const [tab, query] = (location.hash.slice(1) || "nueva").split("?");
+  const params = new URLSearchParams(query || "");
+  const name = tab.startsWith("post-") ? "detalle" : tab;
+  document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== "tab-" + name));
+  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.tab === name || (name === "detalle" && a.dataset.tab === "historial")));
+  banner("");
+  if (name === "historial") loadHistory();
+  if (name === "detalle") loadDetail(Number(tab.slice(5)));
+  if (name === "cuentas") {
+    loadAccounts();
+    if (params.get("conectada")) banner(`¡${esc(NETS[params.get("conectada")]?.label || "Cuenta")} conectada!`, "ok");
+  }
+  if (name === "ajustes") loadSettings();
+  if (name === "nueva") loadStatus().then(renderTargets);
+}
+window.addEventListener("hashchange", route);
+
+async function loadStatus() {
+  state.status = await api("/api/status");
+  return state.status;
+}
+
+// ---------- nueva publicación ----------
+const drop = $("#drop"), fileInput = $("#file");
+$("#pick").onclick = () => fileInput.click();
+fileInput.onchange = () => fileInput.files[0] && uploadFile(fileInput.files[0]);
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => {
+  e.preventDefault(); drop.classList.remove("over");
+  if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
+});
+
+function uploadFile(file) {
+  banner("");
+  const bar = $("#upload-progress"); bar.hidden = false; bar.value = 0;
+  const fd = new FormData(); fd.append("file", file);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/uploads");
+  xhr.upload.onprogress = (e) => e.lengthComputable && (bar.value = (e.loaded / e.total) * 100);
+  xhr.onload = async () => {
+    bar.hidden = true;
+    let body = {}; try { body = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status >= 400) return banner(esc(body.detail || "No se pudo subir el archivo."), "err");
+    state.upload = body; state.edited = {};
+    if (!state.status) await loadStatus();
+    showCompose();
+  };
+  xhr.onerror = () => { bar.hidden = true; banner("Se cortó la subida del archivo.", "err"); };
+  xhr.send(fd);
+}
+
+function showCompose() {
+  const { info } = state.upload.validation;
+  const mins = Math.floor(info.duration / 60), secs = Math.round(info.duration % 60);
+  $("#file-summary").innerHTML = `<strong>${esc(state.upload.filename)}</strong><br>
+    <span class="muted">${info.width}×${info.height} · ${mins}:${String(secs).padStart(2, "0")} min ·
+    ${(info.size_bytes / 1048576).toFixed(1)} MB · ${esc(info.video_codec || "?")}/${esc(info.audio_codec || "sin audio")} · ${info.fps} fps</span>`;
+  drop.hidden = true; $("#compose").hidden = false;
+  renderTargets(); renderPerNetwork(); syncTexts();
+}
+
+function renderTargets() {
+  if (!state.upload || !state.status) return;
+  const v = state.upload.validation.platforms;
+  $("#targets").innerHTML = Object.keys(NETS).map((n) => {
+    const r = v[n], acc = state.status.accounts[n];
+    const notes = [
+      ...r.errors.map((e) => `<li class="err">✗ ${esc(e)}</li>`),
+      ...r.warnings.map((w) => `<li class="warn">⚠ ${esc(w)}</li>`),
+    ];
+    if (!acc.connected && !(n === "tiktok" && state.status.settings.tiktok_mode === "manual"))
+      notes.push(`<li class="warn">⚠ Cuenta no conectada. <a href="#cuentas">Conectala</a> antes de publicar.</li>`);
+    if (n === "tiktok") notes.push(`<li class="muted">Modo: ${esc(state.status.settings.tiktok_mode)}</li>`);
+    return `<div class="target"><label><input type="checkbox" name="target" value="${n}" ${r.ok ? "checked" : ""}>
+      ${NETS[n].label} ${r.ok ? "✓" : "— no pasa la validación"}</label>${notes.length ? `<ul>${notes.join("")}</ul>` : ""}</div>`;
+  }).join("");
+  document.querySelectorAll("input[name=target]").forEach((c) => (c.onchange = renderPerNetwork));
+}
+
+function selectedTargets() {
+  return [...document.querySelectorAll("input[name=target]:checked")].map((c) => c.value);
+}
+
+function renderPerNetwork() {
+  const limits = state.status.text_limits;
+  const keep = {};
+  document.querySelectorAll("#per-network [data-net]").forEach((el) => (keep[el.dataset.net + ":" + el.dataset.kind] = el.value));
+  $("#per-network").innerHTML = selectedTargets().map((n) => `
+    <div class="net-box ${n}">
+      ${n === "youtube" ? `<div class="row">
+        <label class="field"><span>Título de YouTube <small class="counter" data-for="youtube:title"></small></span>
+          <input type="text" data-net="youtube" data-kind="title" maxlength="100"></label>
+        <label class="field"><span>Visibilidad</span>
+          <select data-net="youtube" data-kind="privacy"><option value="public">Pública</option><option value="unlisted">No listada</option><option value="private">Privada</option></select></label>
+      </div>` : ""}
+      <label class="field"><span>${n === "youtube" ? "Descripción" : "Texto"} para ${NETS[n].label} <small class="counter" data-for="${n}:text" data-limit="${limits[n]}"></small></span>
+        <textarea rows="3" data-net="${n}" data-kind="text"></textarea></label>
+    </div>`).join("");
+  document.querySelectorAll("#per-network [data-net]").forEach((el) => {
+    const key = el.dataset.net + ":" + el.dataset.kind;
+    if (keep[key] !== undefined) el.value = keep[key];
+    el.addEventListener("input", () => { state.edited[key] = true; updateCounters(); });
+  });
+  syncTexts();
+}
+
+function syncTexts() {
+  const base = $("#base-text").value;
+  document.querySelectorAll("#per-network [data-kind=text]").forEach((el) => {
+    if (!state.edited[el.dataset.net + ":text"]) el.value = base;
+  });
+  const title = $("#per-network [data-kind=title]");
+  if (title && !state.edited["youtube:title"]) title.value = (base.split("\n")[0] || "").slice(0, 100);
+  updateCounters();
+}
+$("#base-text").addEventListener("input", syncTexts);
+
+function updateCounters() {
+  const base = $("#base-text").value.length;
+  $(".counter[data-for=base]").textContent = `${base} caracteres`;
+  document.querySelectorAll("#per-network .counter").forEach((c) => {
+    const [net, kind] = c.dataset.for.split(":");
+    const el = $(`#per-network [data-net=${net}][data-kind=${kind}]`);
+    const limit = kind === "title" ? 100 : Number(c.dataset.limit);
+    const len = el ? el.value.length : 0;
+    c.textContent = `${len}/${limit}`; c.classList.toggle("over", len > limit);
+  });
+}
+
+document.querySelectorAll("input[name=when]").forEach((r) => (r.onchange = () => {
+  $("#when-at").disabled = r.value !== "later" || !r.checked;
+  $("#publish").textContent = $("input[name=when]:checked").value === "later" ? "Programar" : "Publicar";
+}));
+
+$("#restart").onclick = resetCompose;
+function resetCompose() {
+  state.upload = null; state.edited = {};
+  $("#compose").reset(); $("#compose").hidden = true; drop.hidden = false; fileInput.value = "";
+  $("#when-at").disabled = true; $("#publish").textContent = "Publicar";
+}
+
+$("#compose").onsubmit = async (e) => {
+  e.preventDefault();
+  const nets = selectedTargets();
+  if (!nets.length) return banner("Elegí al menos una red.", "err");
+  let scheduled_at = null;
+  if ($("input[name=when]:checked").value === "later") {
+    const v = $("#when-at").value;
+    if (!v) return banner("Elegí la fecha y hora.", "err");
+    const d = new Date(v); // datetime-local = tu hora local
+    if (d <= new Date()) return banner("La fecha tiene que ser en el futuro.", "err");
+    scheduled_at = d.toISOString();
+  }
+  const targets = {};
+  for (const n of nets) {
+    const get = (k) => $(`#per-network [data-net=${n}][data-kind=${k}]`)?.value;
+    targets[n] = { text: get("text") || "" };
+    if (n === "youtube") { targets[n].title = get("title") || null; targets[n].privacy = get("privacy"); }
+  }
+  $("#publish").disabled = true;
+  try {
+    const post = await api("/api/posts", { method: "POST", body: JSON.stringify({
+      upload_id: state.upload.upload_id, filename: state.upload.filename,
+      base_text: $("#base-text").value, scheduled_at, targets }) });
+    resetCompose();
+    location.hash = "post-" + post.id;
+  } catch (err) { banner(esc(err.message), "err"); }
+  finally { $("#publish").disabled = false; }
+};
+
+// ---------- historial ----------
+document.querySelectorAll("input[name=filter]").forEach((r) => (r.onchange = loadHistory));
+async function loadHistory() {
+  const filter = $("input[name=filter]:checked").value;
+  const posts = await api("/api/posts?filter=" + filter);
+  $("#history").innerHTML = posts.length ? posts.map((p) => `
+    <div class="post" data-id="${p.id}">
+      <div class="post-head"><strong>${esc(p.filename)}</strong><span class="muted">${fmtDate(p.created_at)}${p.scheduled_at ? " · programada para " + fmtDate(p.scheduled_at) : ""}</span></div>
+      <div class="post-text">${esc(p.base_text) || "<em>(sin texto)</em>"}</div>
+      <div class="chips">${p.jobs.map((j) => `<span class="chip s-${j.status}">${NETS[j.platform].short}: ${STATUS_LABEL[j.status]}${j.late ? " (tarde)" : ""}</span>
+        ${j.url && j.status !== "listo_para_subir" ? `<a class="chip" href="${esc(j.url)}" target="_blank" rel="noopener">ver ↗</a>` : ""}`).join("")}</div>
+    </div>`).join("") : `<p class="muted">No hay publicaciones${filter !== "todas" ? " con ese filtro" : " todavía"}.</p>`;
+  document.querySelectorAll(".post").forEach((el) => (el.onclick = (e) => {
+    if (e.target.tagName !== "A") location.hash = "post-" + el.dataset.id;
+  }));
+  if (posts.some((p) => p.jobs.some((j) => ACTIVE.has(j.status)))) {
+    clearInterval(state.refreshTimer); state.refreshTimer = setInterval(loadHistory, 4000);
+  }
+}
+
+// ---------- detalle ----------
+async function loadDetail(id) {
+  let post;
+  try { post = await api("/api/posts/" + id); } catch (err) { return banner(esc(err.message), "err"); }
+  const hasError = post.jobs.some((j) => j.status === "error");
+  $("#detail").innerHTML = `
+    <h2>${esc(post.filename)}</h2>
+    <p class="muted">Creada ${fmtDate(post.created_at)}${post.scheduled_at ? " · programada para " + fmtDate(post.scheduled_at) : ""}</p>
+    <p style="white-space:pre-wrap">${esc(post.base_text)}</p>
+    <div id="jobs"></div>
+    ${hasError ? `<div class="actions"><button class="primary" id="retry">Reintentar las que fallaron</button></div>` : ""}`;
+  const box = $("#jobs");
+  for (const j of post.jobs) {
+    const el = $("#tpl-job").content.cloneNode(true);
+    $(".net", el).textContent = NETS[j.platform].label;
+    const badge = $(".badge", el); badge.textContent = STATUS_LABEL[j.status] + (j.late ? " · salió tarde" : ""); badge.classList.add("s-" + j.status);
+    const parts = [];
+    if (j.scheduled_at && j.status === "programado") parts.push(`<div>Sale el ${fmtDate(j.scheduled_at)}</div>`);
+    if (j.error) parts.push(`<div class="error-msg">${esc(j.error)}</div>`);
+    if (j.note) parts.push(`<div class="muted">${esc(j.note)}</div>`);
+    if (j.url && j.status !== "listo_para_subir") parts.push(`<div><a href="${esc(j.url)}" target="_blank" rel="noopener">Ver publicación ↗</a></div>`);
+    const btns = [];
+    if (j.status === "programado") {
+      btns.push(`<input type="datetime-local" data-resched="${j.id}" style="width:auto">`,
+        `<button class="small" data-act="reschedule" data-id="${j.id}">Reprogramar</button>`,
+        `<button class="small" data-act="cancel" data-id="${j.id}">Cancelar</button>`);
+    }
+    if (j.status === "listo_para_subir") {
+      btns.push(`<button class="small" data-act="copy-open" data-id="${j.id}">Copiar texto y abrir TikTok</button>`,
+        `<button class="small" data-act="folder" data-id="${j.id}">Abrir carpeta del video</button>`,
+        `<button class="small" data-act="confirm" data-id="${j.id}">Ya lo subí</button>`);
+    }
+    if (btns.length) parts.push(`<div class="actions">${btns.join("")}</div>`);
+    $(".job-body", el).innerHTML = parts.join("");
+    box.appendChild(el);
+  }
+  box.querySelectorAll("button[data-act]").forEach((b) => (b.onclick = () => jobAction(b.dataset.act, Number(b.dataset.id), post)));
+  if ($("#retry")) $("#retry").onclick = async () => { await api(`/api/posts/${id}/retry`, { method: "POST" }); loadDetail(id); };
+  clearInterval(state.refreshTimer);
+  if (post.jobs.some((j) => ACTIVE.has(j.status))) state.refreshTimer = setTimeout(() => loadDetail(id), 3000);
+}
+
+async function jobAction(act, id, post) {
+  const job = post.jobs.find((j) => j.id === id);
+  try {
+    if (act === "cancel") await api(`/api/jobs/${id}/cancel`, { method: "POST" });
+    if (act === "reschedule") {
+      const v = $(`[data-resched="${id}"]`).value;
+      if (!v) return banner("Elegí la nueva fecha y hora.", "err");
+      await api(`/api/jobs/${id}/reschedule`, { method: "POST", body: JSON.stringify({ scheduled_at: new Date(v).toISOString() }) });
+    }
+    if (act === "copy-open") {
+      try { await navigator.clipboard.writeText(job.text || ""); banner("Texto copiado al portapapeles. Pegalo en TikTok.", "ok"); }
+      catch { banner("No pude copiar el texto: copialo de texto.txt en la carpeta.", "err"); }
+      window.open("https://www.tiktok.com/upload", "_blank", "noopener");
+      return;
+    }
+    if (act === "folder") { await api(`/api/jobs/${id}/open-folder`, { method: "POST" }); return; }
+    if (act === "confirm") await api(`/api/jobs/${id}/confirm`, { method: "POST" });
+    loadDetail(post.id);
+  } catch (err) { banner(esc(err.message), "err"); }
+}
+
+// ---------- cuentas ----------
+async function loadAccounts() {
+  const s = await loadStatus();
+  $("#accounts").innerHTML = Object.entries(s.accounts).map(([n, a]) => {
+    let st, btn;
+    if (a.missing_credentials.length) {
+      st = `<span class="error-msg">Faltan en <code>.env</code>: ${a.missing_credentials.map(esc).join(", ")}</span>`;
+      btn = "";
+    } else if (a.connected && a.status === "vencida") {
+      st = `<span class="error-msg">Token vencido${a.account_name ? " (" + esc(a.account_name) + ")" : ""}</span>`;
+      btn = `<a href="/auth/${n}/start"><button class="primary">Reconectar</button></a>`;
+    } else if (a.connected) {
+      st = `Conectada como <strong>${esc(a.account_name || "—")}</strong>`;
+      btn = `<a href="/auth/${n}/start"><button class="secondary">Reconectar</button></a>
+             <button class="secondary" data-disc="${n}">Desconectar</button>`;
+    } else {
+      st = "Desconectada";
+      btn = `<a href="/auth/${n}/start"><button class="primary">Conectar</button></a>`;
+    }
+    return `<div class="card"><h3>${NETS[n].label}</h3><p>${st}</p><div class="actions">${btn}</div>
+      <p class="muted">Redirect URI para la consola: <code>${esc(a.redirect_uri)}</code></p></div>`;
+  }).join("");
+  document.querySelectorAll("[data-disc]").forEach((b) => (b.onclick = async () => {
+    await api(`/api/accounts/${b.dataset.disc}/disconnect`, { method: "POST" }); loadAccounts();
+  }));
+}
+
+// ---------- ajustes ----------
+async function loadSettings() {
+  const s = await loadStatus();
+  const f = $("#settings-form");
+  f.querySelectorAll("input[name=tiktok_mode]").forEach((r) => (r.checked = r.value === s.settings.tiktok_mode));
+  f.youtube_shorts_tag.checked = !!s.settings.youtube_shorts_tag;
+  f.delete_uploads_when_done.checked = !!s.settings.delete_uploads_when_done;
+  $("#tools").innerHTML = `
+    <li>${s.tools.ffprobe ? "✓" : "✗"} ffprobe (FFmpeg) ${s.tools.ffprobe ? "" : "— no lo encuentro: instalalo (T4)"}</li>
+    <li>${s.tools.cloudflared ? "✓" : "✗"} cloudflared ${s.tools.cloudflared ? "" : "— no lo encuentro: hace falta para Instagram (T4)"}</li>`;
+}
+$("#settings-form").addEventListener("change", async () => {
+  const f = $("#settings-form");
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    tiktok_mode: f.querySelector("input[name=tiktok_mode]:checked")?.value,
+    youtube_shorts_tag: f.youtube_shorts_tag.checked,
+    delete_uploads_when_done: f.delete_uploads_when_done.checked }) });
+  const ok = $("#settings-saved"); ok.hidden = false; setTimeout(() => (ok.hidden = true), 1500);
+});
+
+route();
