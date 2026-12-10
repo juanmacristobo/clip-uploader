@@ -59,15 +59,16 @@ La primera vez `uv` descarga lo que necesita (tarda un minuto). Después se abre
 2. **Nueva publicación** → arrastrá el clip. La app lo revisa con `ffprobe` y te dice qué red lo acepta y por qué no, si alguna no.
 3. Escribí el **texto base**: se copia a cada red hasta que edites el de una en particular. YouTube además lleva un título (se precarga con la primera línea).
    - **Plantillas:** en **Ajustes → Plantillas de texto** guardás lo que repetís (hashtags, firma, links) y lo editás o borrás cuando quieras. Al armar la publicación, debajo del texto base y del texto de cada red aparecen botones `+ Nombre`: un clic suma la plantilla al final (o donde tengas el cursor), separada por una línea en blanco.
-4. Elegí **Ahora** o **Programar** y tocá Publicar.
-5. Vas al detalle: cada red muestra su estado (`Subiendo…`, `Procesando…`, `Publicado`, `Borrador enviado`, `Error`…) y el link cuando existe. Si una falla, **Reintentar** vuelve a intentar solo esa.
-6. **Historial** muestra todo, con filtros por "con error" y "programadas".
+4. Si publicás en YouTube, elegí la **miniatura**: "La elige YouTube", "Un momento del clip" (movés el slider y ves el cuadro) o "Subir imagen" (JPG o PNG). Para que YouTube acepte miniaturas propias, el canal tiene que estar verificado con el teléfono en [youtube.com/verify](https://www.youtube.com/verify).
+5. Elegí **Ahora** o **Programar** y tocá Publicar.
+6. Vas al detalle: cada red muestra su estado (`Subiendo…`, `Procesando…`, `Publicado`, `Borrador enviado`, `Error`…) y el link cuando existe. Si una falla, **Reintentar** vuelve a intentar solo esa.
+7. **Historial** muestra todo, con filtros por "con error" y "programadas".
 
 ### Qué hace cada red por dentro
 
 - **Instagram:** crea el Reel y le manda el archivo directo a Meta (subida "resumable" a `rupload.facebook.com`). Después espera a que Instagram lo procese y lo publica.
   - *Plan B* (si la subida directa fallara): poné `INSTAGRAM_UPLOAD=tunnel` en el `.env`. La app abre un **túnel temporal** (`cloudflared`) que expone solo ese video, en una ruta con un token aleatorio, Meta lo descarga de ahí, y el túnel se cierra apenas Instagram terminó (o a los 15 min como máximo).
-- **YouTube:** sube el video en partes. Si programaste, lo sube ya como privado con fecha de publicación (`publishAt`) y YouTube lo hace público solo a esa hora, aunque tu PC esté apagada.
+- **YouTube:** sube el video en partes. Si programaste, lo sube ya como privado con fecha de publicación (`publishAt`) y YouTube lo hace público solo a esa hora, aunque tu PC esté apagada. Si elegiste miniatura, espera a que YouTube termine de procesar el video y la pone con `thumbnails.set` (mientras tanto el trabajo dice `Procesando…`). Si YouTube no la acepta, el video queda publicado igual y el motivo aparece en el detalle.
 - **TikTok:** según el modo en **Ajustes**:
   - *Borrador* (por defecto): el video llega a tu bandeja de TikTok y lo terminás de publicar desde el celular.
   - *Manual*: la app no llama a TikTok. Deja el video y el texto en `data/para-tiktok/publicacion-N/`; desde el detalle tocás "Copiar texto y abrir TikTok", lo subís a mano y después "Ya lo subí".
@@ -112,6 +113,7 @@ app/
   service.py       publicar, reintentar, cancelar, reprogramar
   scheduler.py     dispara los trabajos programados
   validate.py      ffprobe + reglas de cada red
+  thumbnail.py     miniatura de YouTube: cuadro del clip con ffmpeg o imagen propia
   tunnel.py        plan B de Instagram: mini servidor de un archivo + cloudflared
   platforms/       instagram.py, youtube.py, tiktok.py (misma interfaz: base.py)
   static/          index.html, app.js, styles.css

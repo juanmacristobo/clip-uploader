@@ -49,7 +49,8 @@ class Publisher:
             else:
                 status, job_sched = st.PENDIENTE, None
             self.db.create_job(post_id, platform, status, t.get("text") or "",
-                               title=t.get("title"), privacy=t.get("privacy"), scheduled_at=job_sched)
+                               title=t.get("title"), privacy=t.get("privacy"), scheduled_at=job_sched,
+                               thumbnail=t.get("thumbnail"))
         return post_id
 
     def start_pending(self, post_id: int) -> list[int]:
@@ -108,6 +109,9 @@ class Publisher:
             post = self.db.get_post(post_id)
             if post:
                 Path(post["path"]).unlink(missing_ok=True)
+            for j in jobs:
+                if j.get("thumbnail"):
+                    Path(j["thumbnail"]).unlink(missing_ok=True)
 
     # --- reintentar / cancelar / reprogramar ---
     def retry(self, post_id: int) -> list[int]:

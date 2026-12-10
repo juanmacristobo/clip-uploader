@@ -21,7 +21,7 @@ from pathlib import Path
 
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -35,6 +35,7 @@ from app.platforms.tiktok import TikTok
 from app.platforms.youtube import YouTube
 from app.scheduler import Scheduler
 from app.service import PLATFORMS, Publisher
+from app.thumbnail import MAX_IMAGE_BYTES, ThumbnailError, extract_frame, image_kind
 from app.validate import ProbeError, validate_file
 
 log = logging.getLogger("clip-uploader")
@@ -47,6 +48,9 @@ class Target(BaseModel):
     text: str = ""
     title: str | None = None
     privacy: str | None = None
+    # Miniatura (solo YouTube): un segundo del clip o el id de una imagen subida con /api/thumbnails
+    thumbnail_time: float | None = None
+    thumbnail_image: str | None = None
 
 
 class NewPost(BaseModel):
@@ -206,6 +210,48 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(404, "No encuentro el archivo subido. Volvé a elegirlo.")
         return path
 
+    # --- miniatura de YouTube ---
+    @app.get("/api/uploads/{upload_id}/frame")
+    async def frame_preview(upload_id: str, t: float = 0.0):
+        """Vista previa del cuadro del segundo `t` (JPEG chico) para el slider de la miniatura."""
+        path = upload_path(upload_id)
+        try:
+            jpg = await asyncio.to_thread(extract_frame, path, t, settings.ffmpeg_path, 480)
+        except ThumbnailError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+
+    @app.post("/api/thumbnails")
+    async def upload_thumbnail(file: UploadFile = File(...)):
+        """Imagen propia para la miniatura: JPG o PNG, hasta 50 MB."""
+        data = await file.read(MAX_IMAGE_BYTES + 1)
+        if len(data) > MAX_IMAGE_BYTES:
+            raise HTTPException(400, "La imagen pesa más de 50 MB, que es lo máximo que acepta YouTube.")
+        kind = image_kind(data[:8])
+        if not kind:
+            raise HTTPException(400, "La miniatura tiene que ser una imagen JPG o PNG.")
+        image_id = f"{uuid.uuid4().hex}.{kind}"
+        (settings.uploads_dir / image_id).write_bytes(data)
+        return {"image_id": image_id}
+
+    def thumbnail_for(upload: Path, t: Target) -> str | None:
+        """Prepara el archivo de la miniatura y devuelve su ruta (o None = la elige YouTube)."""
+        if t.thumbnail_image:
+            if not re.fullmatch(r"[0-9a-f]{32}\.(jpg|png)", t.thumbnail_image):
+                raise HTTPException(400, "Miniatura inválida.")
+            img = settings.uploads_dir / t.thumbnail_image
+            if not img.exists():
+                raise HTTPException(400, "No encuentro la imagen de la miniatura. Volvé a elegirla.")
+            return str(img)
+        if t.thumbnail_time is not None:
+            out = settings.uploads_dir / f"{uuid.uuid4().hex}.jpg"
+            try:
+                extract_frame(upload, t.thumbnail_time, settings.ffmpeg_path, out=out)
+            except ThumbnailError as exc:
+                raise HTTPException(400, f"Miniatura: {exc}") from exc
+            return str(out)
+        return None
+
     # --- publicaciones ---
     def post_view(post: dict) -> dict:
         post = dict(post)
@@ -230,9 +276,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                     raise HTTPException(400, "Visibilidad de YouTube inválida.")
         when = _parse_when(body.scheduled_at)
         validation = await asyncio.to_thread(validate_file, path, settings.ffprobe_path)
+        targets = {k: v.model_dump() for k, v in body.targets.items()}
+        if "youtube" in body.targets:
+            targets["youtube"]["thumbnail"] = await asyncio.to_thread(
+                thumbnail_for, path, body.targets["youtube"])
         post_id = publisher.create_post(
             path=str(path), filename=body.filename, base_text=body.base_text, validation=validation,
-            targets={k: v.model_dump() for k, v in body.targets.items()}, scheduled_at=when)
+            targets=targets, scheduled_at=when)
         publisher.start_pending(post_id)
         return post_view(db.get_post(post_id))
 

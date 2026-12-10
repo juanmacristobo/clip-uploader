@@ -27,6 +27,7 @@ class Settings:
     tiktok_client_secret: str = ""
     cloudflared_path: str = "cloudflared"
     ffprobe_path: str = "ffprobe"
+    ffmpeg_path: str = "ffmpeg"
 
     @property
     def base_url(self) -> str:
@@ -77,4 +78,15 @@ def load_settings() -> Settings:
         tiktok_client_secret=env("TIKTOK_CLIENT_SECRET", "").strip(),
         cloudflared_path=env("CLOUDFLARED_PATH", "").strip() or "cloudflared",
         ffprobe_path=env("FFPROBE_PATH", "").strip() or "ffprobe",
+        ffmpeg_path=env("FFMPEG_PATH", "").strip() or _ffmpeg_next_to(env("FFPROBE_PATH", "").strip()),
     )
+
+
+def _ffmpeg_next_to(ffprobe_path: str) -> str:
+    """Si pusiste la ruta de ffprobe, ffmpeg suele estar en la misma carpeta (FFmpeg trae los dos)."""
+    if ffprobe_path:
+        p = Path(ffprobe_path)
+        candidate = p.with_name(p.name.replace("ffprobe", "ffmpeg"))
+        if candidate != p and candidate.exists():
+            return str(candidate)
+    return "ffmpeg"

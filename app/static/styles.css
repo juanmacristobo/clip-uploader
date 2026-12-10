@@ -97,3 +97,13 @@ button.secondary, button.small { color: var(--ink); }
 .tpl-text { margin-top: .35rem; white-space: pre-wrap; color: var(--muted); font-size: .9rem; }
 .tpl-form { margin-top: .8rem; }
 .tpl-form .actions { margin-top: .6rem; }
+
+/* miniatura de YouTube */
+.thumb { border-top: 1px dashed var(--line); margin-top: .6rem; padding: .6rem 0 .3rem; }
+.thumb-title { display: block; font-size: .9rem; font-weight: 600; margin-bottom: .35rem; }
+.thumb-modes { display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; margin-bottom: .5rem; }
+.thumb-frame { display: flex; align-items: center; gap: .75rem; }
+.thumb-frame input[type=range] { flex: 1; accent-color: var(--yt); }
+.thumb-frame span { min-width: 3.5rem; text-align: right; font-variant-numeric: tabular-nums; }
+.thumb-preview { display: block; max-height: 260px; max-width: 100%; margin: .6rem 0; border-radius: 10px; border: 1px solid var(--line); background: #000; }
+.thumb-help { font-size: .85rem; }

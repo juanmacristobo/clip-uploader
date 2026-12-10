@@ -14,7 +14,9 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" }) : "";
 
-let state = { status: null, upload: null, edited: {}, refreshTimer: null, templates: [] };
+let state = { status: null, upload: null, edited: {}, refreshTimer: null, templates: [], thumb: newThumb() };
+// Miniatura de YouTube: auto (la elige YouTube) | frame (un segundo del clip) | image (imagen tuya)
+function newThumb() { return { mode: "auto", time: null, file: null, url: null }; }
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -76,7 +78,7 @@ function uploadFile(file) {
     bar.hidden = true;
     let body = {}; try { body = JSON.parse(xhr.responseText); } catch {}
     if (xhr.status >= 400) return banner(esc(body.detail || "No se pudo subir el archivo."), "err");
-    state.upload = body; state.edited = {};
+    state.upload = body; state.edited = {}; resetThumb();
     if (!state.status) await loadStatus();
     showCompose();
   };
@@ -131,7 +133,9 @@ function renderPerNetwork() {
       <label class="field"><span>${n === "youtube" ? "Descripción" : "Texto"} para ${NETS[n].label} <small class="counter" data-for="${n}:text" data-limit="${limits[n]}"></small></span>
         <textarea rows="3" data-net="${n}" data-kind="text"></textarea></label>
       <div class="tpl-bar" data-insert="${n}"></div>
+      ${n === "youtube" ? thumbHTML() : ""}
     </div>`).join("");
+  wireThumb();
   document.querySelectorAll("#per-network [data-net]").forEach((el) => {
     const key = el.dataset.net + ":" + el.dataset.kind;
     if (keep[key] !== undefined) el.value = keep[key];
@@ -171,7 +175,7 @@ document.querySelectorAll("input[name=when]").forEach((r) => (r.onchange = () =>
 
 $("#restart").onclick = resetCompose;
 function resetCompose() {
-  state.upload = null; state.edited = {};
+  state.upload = null; state.edited = {}; resetThumb();
   $("#compose").reset(); $("#compose").hidden = true; drop.hidden = false; fileInput.value = "";
   $("#when-at").disabled = true; $("#publish").textContent = "Publicar";
 }
@@ -194,8 +198,12 @@ $("#compose").onsubmit = async (e) => {
     targets[n] = { text: get("text") || "" };
     if (n === "youtube") { targets[n].title = get("title") || null; targets[n].privacy = get("privacy"); }
   }
+  const t = state.thumb;
+  if (targets.youtube && t.mode === "frame") targets.youtube.thumbnail_time = t.time ?? defaultThumbTime();
+  if (targets.youtube && t.mode === "image" && !t.file) return banner("Elegí la imagen para la miniatura, o cambiá a otra opción.", "err");
   $("#publish").disabled = true;
   try {
+    if (targets.youtube && t.mode === "image") targets.youtube.thumbnail_image = await uploadThumbImage(t.file);
     const post = await api("/api/posts", { method: "POST", body: JSON.stringify({
       upload_id: state.upload.upload_id, filename: state.upload.filename,
       base_text: $("#base-text").value, scheduled_at, targets }) });
@@ -204,6 +212,77 @@ $("#compose").onsubmit = async (e) => {
   } catch (err) { banner(esc(err.message), "err"); }
   finally { $("#publish").disabled = false; }
 };
+
+// ---------- miniatura de YouTube ----------
+function resetThumb() {
+  if (state.thumb.url) URL.revokeObjectURL(state.thumb.url);
+  state.thumb = newThumb();
+}
+const fmtSecs = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
+function clipDuration() { return Number(state.upload?.validation?.info?.duration) || 0; }
+function defaultThumbTime() { return Math.min(1, Math.max(0, clipDuration() - 0.1)); }
+
+function thumbHTML() {
+  const t = state.thumb, max = Math.max(0, clipDuration() - 0.1).toFixed(1);
+  const radio = (v, label) => `<label><input type="radio" name="thumb-mode" value="${v}" ${t.mode === v ? "checked" : ""}> ${label}</label>`;
+  return `<div class="thumb">
+    <span class="thumb-title">Miniatura</span>
+    <div class="thumb-modes">${radio("auto", "La elige YouTube")}${radio("frame", "Un momento del clip")}${radio("image", "Subir imagen")}</div>
+    <div class="thumb-frame" ${t.mode === "frame" ? "" : "hidden"}>
+      <input type="range" id="thumb-time" min="0" max="${max}" step="0.1" value="${t.time ?? defaultThumbTime()}">
+      <span id="thumb-time-label" class="muted"></span>
+    </div>
+    <div class="thumb-image" ${t.mode === "image" ? "" : "hidden"}>
+      <input type="file" id="thumb-file" accept="image/jpeg,image/png,.jpg,.jpeg,.png">
+    </div>
+    <img id="thumb-preview" class="thumb-preview" alt="Vista previa de la miniatura" hidden>
+    <p class="muted thumb-help" ${t.mode === "auto" ? "hidden" : ""}>Se pone cuando YouTube termina de procesar el video (puede tardar unos minutos).
+      Tu canal tiene que estar verificado con el teléfono (<a href="https://www.youtube.com/verify" target="_blank" rel="noopener">youtube.com/verify</a>).
+      Si no se puede, el video igual se publica y te aviso en el historial.</p>
+  </div>`;
+}
+
+let thumbTimer = null;
+function wireThumb() {
+  const box = $("#per-network .thumb");
+  if (!box) return;
+  const slider = $("#thumb-time", box), label = $("#thumb-time-label", box), img = $("#thumb-preview", box);
+  const paint = () => {
+    const t = state.thumb;
+    $(".thumb-frame", box).hidden = t.mode !== "frame";
+    $(".thumb-image", box).hidden = t.mode !== "image";
+    $(".thumb-help", box).hidden = t.mode === "auto";
+    label.textContent = fmtSecs(Number(slider.value));
+    if (t.mode === "frame") {
+      clearTimeout(thumbTimer);
+      thumbTimer = setTimeout(() => {
+        img.src = `/api/uploads/${encodeURIComponent(state.upload.upload_id)}/frame?t=${Number(slider.value).toFixed(1)}`;
+        img.hidden = false;
+      }, 150);
+    } else if (t.mode === "image" && t.url) { img.src = t.url; img.hidden = false; }
+    else img.hidden = true;
+  };
+  img.onerror = () => { img.hidden = true; banner("No pude sacar ese cuadro del clip. Probá otro momento.", "err"); };
+  box.querySelectorAll("input[name=thumb-mode]").forEach((r) => (r.onchange = () => { state.thumb.mode = r.value; paint(); }));
+  slider.oninput = () => { state.thumb.time = Number(slider.value); paint(); };
+  $("#thumb-file", box).onchange = (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (!/^image\/(jpeg|png)$/.test(f.type)) { e.target.value = ""; return banner("La miniatura tiene que ser JPG o PNG.", "err"); }
+    if (f.size > 50 * 1048576) { e.target.value = ""; return banner("La imagen pesa más de 50 MB (el máximo de YouTube).", "err"); }
+    if (state.thumb.url) URL.revokeObjectURL(state.thumb.url);
+    state.thumb.file = f; state.thumb.url = URL.createObjectURL(f); paint();
+  };
+  paint();
+}
+
+async function uploadThumbImage(file) {
+  const fd = new FormData(); fd.append("file", file);
+  const res = await fetch("/api/thumbnails", { method: "POST", body: fd });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.detail || "No se pudo subir la imagen de la miniatura.");
+  return body.image_id;
+}
 
 // ---------- historial ----------
 document.querySelectorAll("input[name=filter]").forEach((r) => (r.onchange = loadHistory));

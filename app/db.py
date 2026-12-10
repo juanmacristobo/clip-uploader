@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     late INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     note TEXT,
+    thumbnail TEXT,
     url TEXT,
     external_id TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -120,7 +121,14 @@ class Database:
         self._lock = threading.RLock()
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._add_missing_columns()
             self._conn.commit()
+
+    def _add_missing_columns(self) -> None:
+        """Bases creadas con una versión anterior: agrega las columnas nuevas sin borrar nada."""
+        have = {r[1] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "thumbnail" not in have:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN thumbnail TEXT")
 
     # --- helpers ---
     def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:
@@ -223,11 +231,11 @@ class Database:
 
     def create_job(self, post_id: int, platform: str, status: str, text: str,
                    title: str | None = None, privacy: str | None = None,
-                   scheduled_at: str | None = None) -> int:
+                   scheduled_at: str | None = None, thumbnail: str | None = None) -> int:
         cur = self.execute(
-            "INSERT INTO jobs(post_id, platform, status, text, title, privacy, scheduled_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (post_id, platform, status, text, title, privacy, scheduled_at, iso(now_utc())),
+            "INSERT INTO jobs(post_id, platform, status, text, title, privacy, scheduled_at, thumbnail, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (post_id, platform, status, text, title, privacy, scheduled_at, thumbnail, iso(now_utc())),
         )
         return int(cur.lastrowid)
 
