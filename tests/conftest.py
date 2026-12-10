@@ -18,7 +18,7 @@ async def no_sleep(_seconds: float) -> None:
 def settings(tmp_path: Path) -> Settings:
     s = Settings(
         data_dir=tmp_path / "data",
-        instagram_app_id="ig-id", instagram_app_secret="ig-secret",
+        instagram_app_id="ig-id", instagram_app_secret="ig-secret", instagram_config_id="cfg",
         google_client_id="g-id", google_client_secret="g-secret",
         tiktok_client_key="tt-key", tiktok_client_secret="tt-secret",
     )

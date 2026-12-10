@@ -1,6 +1,6 @@
-import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -11,7 +11,8 @@ from app.platforms.base import PlatformError
 from app.platforms.instagram import Instagram
 from tests.conftest import make_post, no_sleep
 
-G = "https://graph.instagram.com/v24.0"
+G = "https://graph.facebook.com/v24.0"
+RUP = "https://rupload.facebook.com/ig-api-upload/v24.0"
 
 
 class FakeTunnel:
@@ -37,11 +38,9 @@ def tunnel():
 
 @pytest.fixture
 def ig(settings, db, http, tunnel):
-    p = Instagram(settings, db, http, sleep=no_sleep, tunnel_factory=tunnel)
-    db.save_account("instagram", access_token="TOKEN", account_id="1784",
-                    expires_at=iso(now_utc() + timedelta(days=50)), account_name="juanma",
-                    extra={"token_obtained_at": time.time() - 3 * 86400})
-    return p
+    settings.instagram_config_id = "CFG"
+    db.save_account("instagram", access_token="TOKEN", account_id="1784", expires_at=None, account_name="juanma")
+    return Instagram(settings, db, http, sleep=no_sleep, tunnel_factory=tunnel)
 
 
 async def collect(states):
@@ -50,29 +49,60 @@ async def collect(states):
     return on_status
 
 
-@respx.mock
-async def test_happy_path(ig, db, video, tunnel):
-    create = respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
+def mock_finish_and_publish():
     status = respx.get(f"{G}/C1").mock(side_effect=[
         httpx.Response(200, json={"status_code": "IN_PROGRESS"}),
         httpx.Response(200, json={"status_code": "FINISHED"}),
     ])
     publish = respx.post(f"{G}/1784/media_publish").mock(return_value=httpx.Response(200, json={"id": "M1"}))
     respx.get(f"{G}/M1").mock(return_value=httpx.Response(200, json={"permalink": "https://instagram.com/reel/x"}))
-    post = make_post(db, video)
+    return status, publish
+
+
+@respx.mock
+async def test_resumable_happy_path(ig, db, video, tunnel):
+    create = respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1", "uri": f"{RUP}/C1"}))
+    upload = respx.post(f"{RUP}/C1").mock(return_value=httpx.Response(200, json={"success": True, "message": "Upload successful."}))
+    status, publish = mock_finish_and_publish()
     states = []
-    res = await ig.publish({"text": "hola #reel"}, post, await collect(states))
+    res = await ig.publish({"text": "hola #reel"}, make_post(db, video), await collect(states))
     assert res.status == "publicado" and res.url == "https://instagram.com/reel/x"
-    body = create.calls[0].request.content.decode()
-    assert "media_type=REELS" in body and "video_url=https%3A%2F%2Ffake.trycloudflare.com" in body
-    assert "caption=hola+%23reel" in body
-    assert status.call_count == 2 and publish.called
-    assert tunnel.opened == 1 and tunnel.closed == 1
+    body = parse_qs(create.calls[0].request.content.decode())
+    assert body["media_type"] == ["REELS"] and body["upload_type"] == ["resumable"]
+    assert body["caption"] == ["hola #reel"] and "video_url" not in body
+    req = upload.calls[0].request
+    assert req.headers["Authorization"] == "OAuth TOKEN"
+    assert req.headers["offset"] == "0" and req.headers["file_size"] == str(video.stat().st_size)
+    assert req.content == video.read_bytes()
+    assert parse_qs(publish.calls[0].request.content.decode())["creation_id"] == ["C1"]
+    assert status.call_count == 2 and tunnel.opened == 0
     assert states == ["procesando"]
 
 
 @respx.mock
-async def test_processing_error_closes_tunnel(ig, db, video, tunnel):
+async def test_resumable_upload_failure(ig, db, video):
+    respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
+    respx.post(f"{RUP}/C1").mock(return_value=httpx.Response(400, json={
+        "debug_info": {"retriable": False, "type": "ProcessingFailedError", "message": "Request processing failed"}}))
+    with pytest.raises(PlatformError, match="Request processing failed"):
+        await ig.publish({"text": ""}, make_post(db, video), await collect([]))
+
+
+@respx.mock
+async def test_tunnel_plan_b(ig, settings, db, video, tunnel):
+    settings.instagram_upload = "tunnel"
+    create = respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
+    mock_finish_and_publish()
+    res = await ig.publish({"text": "x"}, make_post(db, video), await collect([]))
+    assert res.status == "publicado"
+    body = parse_qs(create.calls[0].request.content.decode())
+    assert body["video_url"][0].startswith("https://fake.trycloudflare.com/m/")
+    assert tunnel.opened == 1 and tunnel.closed == 1
+
+
+@respx.mock
+async def test_tunnel_closes_on_processing_error(ig, settings, db, video, tunnel):
+    settings.instagram_upload = "tunnel"
     respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
     respx.get(f"{G}/C1").mock(return_value=httpx.Response(200, json={"status_code": "ERROR", "status": "Error: video inválido"}))
     publish = respx.post(f"{G}/1784/media_publish")
@@ -82,12 +112,11 @@ async def test_processing_error_closes_tunnel(ig, db, video, tunnel):
 
 
 @respx.mock
-async def test_api_error_message(ig, db, video, tunnel):
+async def test_api_error_message(ig, db, video):
     respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(400, json={
         "error": {"message": "Invalid parameter", "code": 100, "error_user_msg": "El video no cumple los requisitos"}}))
     with pytest.raises(PlatformError, match="El video no cumple los requisitos"):
         await ig.publish({"text": ""}, make_post(db, video), await collect([]))
-    assert tunnel.closed == 1
 
 
 @respx.mock
@@ -100,21 +129,23 @@ async def test_revoked_token_marks_account_expired(ig, db, video):
     assert db.get_account("instagram")["status"] == "vencida"
 
 
+async def test_never_expiring_token_is_not_refreshed(ig):
+    assert await ig.ensure_token() == "TOKEN"  # sin llamadas HTTP (respx no está activo)
+
+
 @respx.mock
-async def test_refreshes_token_close_to_expiry(ig, db, video):
+async def test_refreshes_user_token_close_to_expiry(ig, db):
     db.save_account("instagram", expires_at=iso(now_utc() + timedelta(days=2)))
-    refresh = respx.get("https://graph.instagram.com/refresh_access_token").mock(
+    refresh = respx.get(f"{G}/oauth/access_token").mock(
         return_value=httpx.Response(200, json={"access_token": "NEW", "expires_in": 5184000}))
-    token = await ig.ensure_token()
-    assert refresh.called and token == "NEW"
-    acc = db.get_account("instagram")
-    assert acc["access_token"] == "NEW" and acc["status"] == "conectada"
+    assert await ig.ensure_token() == "NEW"
+    assert "grant_type=fb_exchange_token" in str(refresh.calls[0].request.url)
 
 
 @respx.mock
 async def test_failed_refresh_marks_expired(ig, db):
     db.save_account("instagram", expires_at=iso(now_utc() - timedelta(days=1)))
-    respx.get("https://graph.instagram.com/refresh_access_token").mock(
+    respx.get(f"{G}/oauth/access_token").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Session has expired", "code": 190}}))
     with pytest.raises(PlatformError) as exc:
         await ig.ensure_token()
@@ -122,18 +153,58 @@ async def test_failed_refresh_marks_expired(ig, db):
     assert db.get_account("instagram")["status"] == "vencida"
 
 
+def test_authorize_url_uses_config_id(settings, db):
+    settings.instagram_config_id = "CFG123"
+    q = parse_qs(urlparse(Instagram(settings, db).authorize_url("STATE")).query)
+    assert q["config_id"] == ["CFG123"] and q["client_id"] == ["ig-id"] and q["state"] == ["STATE"]
+    assert q["redirect_uri"] == ["http://localhost:8000/auth/instagram/callback"]
+    assert q["response_type"] == ["code"]
+
+
 @respx.mock
-async def test_oauth_exchange(settings, db, http):
+async def test_oauth_system_user_token_and_assigned_account(settings, db, http):
     ig = Instagram(settings, db, http)
-    url = ig.authorize_url("STATE")
-    assert "client_id=ig-id" in url and "instagram_business_content_publish" in url
-    assert "redirect_uri=http%3A%2F%2Flocalhost%3A8000%2Fauth%2Finstagram%2Fcallback" in url
-    respx.post("https://api.instagram.com/oauth/access_token").mock(return_value=httpx.Response(200, json={
-        "data": [{"access_token": "SHORT", "user_id": "999", "permissions": "x"}]}))
-    respx.get("https://graph.instagram.com/access_token").mock(return_value=httpx.Response(200, json={
-        "access_token": "LONG", "token_type": "bearer", "expires_in": 5183944}))
-    respx.get(f"{G}/me").mock(return_value=httpx.Response(200, json={"user_id": "1784", "username": "juanma"}))
-    await ig.exchange_code("CODE#_")
+    respx.get(f"{G}/oauth/access_token").mock(return_value=httpx.Response(200, json={
+        "access_token": "SYS", "token_type": "bearer"}))  # system user "Never": sin expires_in
+    respx.get(f"{G}/me/assigned_instagram_accounts").mock(return_value=httpx.Response(200, json={
+        "data": [{"id": "1784", "username": "juanma"}]}))
+    await ig.exchange_code("CODE")
     acc = db.get_account("instagram")
-    assert acc["access_token"] == "LONG" and acc["account_id"] == "1784" and acc["account_name"] == "juanma"
-    assert "code=CODE&" in respx.calls[0].request.content.decode() + "&"
+    assert acc["access_token"] == "SYS" and acc["expires_at"] is None
+    assert acc["account_id"] == "1784" and acc["account_name"] == "juanma"
+
+
+@respx.mock
+async def test_oauth_user_token_via_page(settings, db, http):
+    ig = Instagram(settings, db, http)
+    respx.get(f"{G}/oauth/access_token").mock(side_effect=[
+        httpx.Response(200, json={"access_token": "SHORT", "expires_in": 3600}),
+        httpx.Response(200, json={"access_token": "LONG", "expires_in": 5184000}),
+    ])
+    respx.get(f"{G}/me/assigned_instagram_accounts").mock(return_value=httpx.Response(400, json={
+        "error": {"message": "Unknown path", "code": 2500}}))
+    respx.get(f"{G}/me/accounts").mock(return_value=httpx.Response(200, json={
+        "data": [{"name": "Página", "instagram_business_account": {"id": "1785", "username": "jm"}}]}))
+    await ig.exchange_code("CODE")
+    acc = db.get_account("instagram")
+    assert acc["access_token"] == "LONG" and acc["account_id"] == "1785" and acc["expires_at"]
+
+
+@respx.mock
+async def test_oauth_no_ig_account_found(settings, db, http):
+    ig = Instagram(settings, db, http)
+    respx.get(f"{G}/oauth/access_token").mock(return_value=httpx.Response(200, json={"access_token": "SYS"}))
+    respx.get(f"{G}/me/assigned_instagram_accounts").mock(return_value=httpx.Response(200, json={"data": []}))
+    respx.get(f"{G}/me/accounts").mock(return_value=httpx.Response(200, json={"data": []}))
+    with pytest.raises(PlatformError, match="INSTAGRAM_USER_ID"):
+        await ig.exchange_code("CODE")
+
+
+@respx.mock
+async def test_oauth_with_manual_user_id(settings, db, http):
+    settings.instagram_user_id = "999"
+    ig = Instagram(settings, db, http)
+    respx.get(f"{G}/oauth/access_token").mock(return_value=httpx.Response(200, json={"access_token": "SYS"}))
+    respx.get(f"{G}/999").mock(return_value=httpx.Response(200, json={"username": "juanma"}))
+    await ig.exchange_code("CODE")
+    assert db.get_account("instagram")["account_id"] == "999"

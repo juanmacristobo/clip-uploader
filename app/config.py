@@ -17,6 +17,9 @@ class Settings:
     instagram_app_id: str = ""
     instagram_app_secret: str = ""
     instagram_redirect_uri: str = ""
+    instagram_config_id: str = ""
+    instagram_user_id: str = ""
+    instagram_upload: str = "resumable"  # resumable | tunnel (plan B)
     instagram_graph_version: str = "v24.0"
     google_client_id: str = ""
     google_client_secret: str = ""
@@ -48,7 +51,7 @@ class Settings:
 
     def missing_credentials(self, platform: str) -> list[str]:
         keys = {
-            "instagram": ["INSTAGRAM_APP_ID", "INSTAGRAM_APP_SECRET"],
+            "instagram": ["INSTAGRAM_APP_ID", "INSTAGRAM_APP_SECRET", "INSTAGRAM_CONFIG_ID"],
             "youtube": ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
             "tiktok": ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET"],
         }[platform]
@@ -64,6 +67,9 @@ def load_settings() -> Settings:
         instagram_app_id=env("INSTAGRAM_APP_ID", "").strip(),
         instagram_app_secret=env("INSTAGRAM_APP_SECRET", "").strip(),
         instagram_redirect_uri=env("INSTAGRAM_REDIRECT_URI", "").strip(),
+        instagram_config_id=env("INSTAGRAM_CONFIG_ID", "").strip(),
+        instagram_user_id=env("INSTAGRAM_USER_ID", "").strip(),
+        instagram_upload=(env("INSTAGRAM_UPLOAD", "").strip().lower() or "resumable"),
         instagram_graph_version=env("INSTAGRAM_GRAPH_VERSION", "v24.0").strip(),
         google_client_id=env("GOOGLE_CLIENT_ID", "").strip(),
         google_client_secret=env("GOOGLE_CLIENT_SECRET", "").strip(),

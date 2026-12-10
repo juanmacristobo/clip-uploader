@@ -10,10 +10,10 @@ Necesitás tener hechas las tareas T1–T4 de la guía `guias/tareas-previas-T0-
 
 | Tarea | Qué es | Para qué sirve acá |
 |---|---|---|
-| T1 | App en Meta for Developers con "Instagram API with Instagram Login", tu cuenta como tester | Te da `INSTAGRAM_APP_ID` y `INSTAGRAM_APP_SECRET` |
+| T1 | App en Meta for Developers con Unified login (Facebook Login for Business): una configuración con token de system user que no vence, tu cuenta de IG como asset y los permisos `instagram_basic` + `instagram_content_publish` | Te da `INSTAGRAM_APP_ID` y `INSTAGRAM_APP_SECRET` (el App ID y App secret de la app de Meta) y `INSTAGRAM_CONFIG_ID` (el ID de la configuración) |
 | T2 | Proyecto en Google Cloud con YouTube Data API v3 y credenciales OAuth (app web), pantalla de consentimiento "In production" | Te da `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET` |
 | T3 | App en TikTok for Developers (plataforma Desktop) en Sandbox, con Login Kit + Content Posting API y tu cuenta como usuario de prueba | Te da `TIKTOK_CLIENT_KEY` y `TIKTOK_CLIENT_SECRET` |
-| T4 | Instalar **uv** (o Python 3.12+), **FFmpeg** (trae `ffprobe`) y **cloudflared** | Arrancar la app, validar videos y crear el túnel de Instagram |
+| T4 | Instalar **uv** (o Python 3.12+) y **FFmpeg** (trae `ffprobe`). **cloudflared** es opcional | Arrancar la app y validar videos. cloudflared solo hace falta para el plan B de Instagram |
 
 En las tres consolas, la **Redirect URI** tiene que ser exactamente (sin barra al final):
 
@@ -23,7 +23,7 @@ http://localhost:8000/auth/youtube/callback
 http://localhost:8000/auth/tiktok/callback
 ```
 
-Para comprobar T4, abrí una terminal (PowerShell) y corré estos tres comandos. Cada uno tiene que mostrar una versión, no un error:
+Para comprobar T4, abrí una terminal (PowerShell) y corré estos comandos. Cada uno tiene que mostrar una versión, no un error (`cloudflared` solo si lo instalaste):
 
 ```powershell
 uv --version
@@ -64,7 +64,8 @@ La primera vez `uv` descarga lo que necesita (tarda un minuto). Después se abre
 
 ### Qué hace cada red por dentro
 
-- **Instagram:** Meta no acepta el archivo directo, lo descarga de una URL pública. La app abre un **túnel temporal** (`cloudflared`) que expone solo ese video, en una ruta con un token aleatorio, y lo cierra apenas Instagram terminó de procesarlo (o a los 15 min como máximo).
+- **Instagram:** crea el Reel y le manda el archivo directo a Meta (subida "resumable" a `rupload.facebook.com`). Después espera a que Instagram lo procese y lo publica.
+  - *Plan B* (si la subida directa fallara): poné `INSTAGRAM_UPLOAD=tunnel` en el `.env`. La app abre un **túnel temporal** (`cloudflared`) que expone solo ese video, en una ruta con un token aleatorio, Meta lo descarga de ahí, y el túnel se cierra apenas Instagram terminó (o a los 15 min como máximo).
 - **YouTube:** sube el video en partes. Si programaste, lo sube ya como privado con fecha de publicación (`publishAt`) y YouTube lo hace público solo a esa hora, aunque tu PC esté apagada.
 - **TikTok:** según el modo en **Ajustes**:
   - *Borrador* (por defecto): el video llega a tu bandeja de TikTok y lo terminás de publicar desde el celular.
@@ -81,12 +82,12 @@ La primera vez `uv` descarga lo que necesita (tarda un minuto). Después se abre
 
 Hacela con un clip vertical cortito (10–30 s) que no te moleste publicar.
 
-- [ ] La app arranca y en **Ajustes → Herramientas** aparecen ✓ ffprobe y ✓ cloudflared.
-- [ ] **Cuentas:** conectar Instagram. *Si Meta rechaza la redirect `http://localhost...`, avisale a Claude: hay plan B (variable `INSTAGRAM_REDIRECT_URI`).*
+- [ ] La app arranca y en **Ajustes → Herramientas** aparece ✓ ffprobe.
+- [ ] **Cuentas:** conectar Instagram. Tiene que aparecer "Conectada como" con tu usuario de IG. *Si Meta rechaza la redirect `http://localhost...`, o si dice que no encontró tu cuenta de Instagram, pasale el mensaje a Claude.*
 - [ ] **Cuentas:** conectar YouTube. Si Google muestra "Google no verificó esta app", tocá "Avanzado → Ir a … (no seguro)": es tu propia app.
 - [ ] **Cuentas:** conectar TikTok (con la cuenta agregada como usuario de prueba del Sandbox).
 - [ ] Publicar al instante en las 3 redes y anotar el resultado de cada una:
-  - [ ] Instagram: ¿aparece el Reel? ¿el estado dice Publicado con link? (Esto confirma que Meta pudo bajar el video por el túnel.)
+  - [ ] Instagram: ¿aparece el Reel? ¿el estado dice Publicado con link? (Esto confirma que la subida directa funciona. Si falla la subida, probá el plan B con `INSTAGRAM_UPLOAD=tunnel`.)
   - [ ] YouTube: ¿aparece como Short público?
   - [ ] TikTok: ¿llegó el borrador a la bandeja de la app del celular? Si da error, copiá el mensaje y pasá a modo *Manual* en Ajustes.
 - [ ] Programar otro clip para dentro de 10 minutos, con la app abierta, y ver que sale en las 3.
@@ -110,7 +111,7 @@ app/
   service.py       publicar, reintentar, cancelar, reprogramar
   scheduler.py     dispara los trabajos programados
   validate.py      ffprobe + reglas de cada red
-  tunnel.py        mini servidor de un archivo + cloudflared
+  tunnel.py        plan B de Instagram: mini servidor de un archivo + cloudflared
   platforms/       instagram.py, youtube.py, tiktok.py (misma interfaz: base.py)
   static/          index.html, app.js, styles.css
 tests/

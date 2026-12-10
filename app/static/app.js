@@ -322,7 +322,7 @@ async function loadSettings() {
   f.delete_uploads_when_done.checked = !!s.settings.delete_uploads_when_done;
   $("#tools").innerHTML = `
     <li>${s.tools.ffprobe ? "✓" : "✗"} ffprobe (FFmpeg) ${s.tools.ffprobe ? "" : "— no lo encuentro: instalalo (T4)"}</li>
-    <li>${s.tools.cloudflared ? "✓" : "✗"} cloudflared ${s.tools.cloudflared ? "" : "— no lo encuentro: hace falta para Instagram (T4)"}</li>`;
+    <li>${s.tools.cloudflared ? "✓" : "✗"} cloudflared ${s.tools.cloudflared ? "" : "— no instalado: solo hace falta para el plan B de Instagram (INSTAGRAM_UPLOAD=tunnel)"}</li>`;
 }
 $("#settings-form").addEventListener("change", async () => {
   const f = $("#settings-form");

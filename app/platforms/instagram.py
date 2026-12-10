@@ -1,11 +1,20 @@
-"""Instagram (Reels) con la "Instagram API with Instagram Login" (graph.instagram.com).
+"""Instagram (Reels) con Unified login / Facebook Login for Business (graph.facebook.com).
 
-Flujo de publicación (paso a paso):
-1. Abrir el túnel temporal: el video queda en una URL pública https://<aleatorio>.trycloudflare.com/m/<token>.mp4
-2. Crear un "contenedor" (media_type=REELS) pasándole esa URL en `video_url`. Meta descarga el video.
-3. Consultar `status_code` del contenedor hasta que diga FINISHED (o ERROR).
-4. Cerrar el túnel (Meta ya tiene el archivo).
-5. `media_publish`: el Reel sale publicado. Después pedimos el `permalink` para mostrar el link.
+Conectar la cuenta (paso a paso):
+1. El botón "Conectar" te manda al diálogo de login de Facebook con el `config_id` de tu configuración
+   de Facebook Login for Business (ahí se definen los permisos `instagram_basic` +
+   `instagram_content_publish` y el tipo de token).
+2. Facebook vuelve a la app con un código, que se canjea por un token en `oauth/access_token`.
+   Con un token de *system user* con vencimiento "Never", no hace falta renovarlo nunca.
+3. La app busca el ID de tu cuenta de Instagram (o usa INSTAGRAM_USER_ID del .env).
+
+Publicar (paso a paso):
+1. Crear un "contenedor" de Reel en `/<IG_ID>/media`.
+   - Por defecto con `upload_type=resumable` y después se manda el archivo directo a
+     `rupload.facebook.com` (subida directa, sin túnel).
+   - Plan B (`INSTAGRAM_UPLOAD=tunnel`): se abre el túnel temporal y se pasa la URL en `video_url`.
+2. Consultar `status_code` hasta FINISHED (o ERROR).
+3. `media_publish` con `creation_id`: el Reel sale publicado. Después se pide el `permalink`.
 """
 from __future__ import annotations
 
@@ -13,7 +22,7 @@ import time
 from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
 from pathlib import Path
-from typing import Callable
+from typing import AsyncIterator, Callable
 from urllib.parse import urlencode
 
 import httpx
@@ -22,18 +31,24 @@ from app import db as states
 from app.platforms.base import Platform, PlatformError, PublishResult, StatusCallback, api_error_message
 from app.tunnel import open_tunnel
 
-AUTH_URL = "https://www.instagram.com/oauth/authorize"
-TOKEN_URL = "https://api.instagram.com/oauth/access_token"
-GRAPH = "https://graph.instagram.com"
-SCOPES = ["instagram_business_basic", "instagram_business_content_publish"]
+GRAPH = "https://graph.facebook.com"
+RUPLOAD = "https://rupload.facebook.com/ig-api-upload"
+DIALOG = "https://www.facebook.com"
+READ_CHUNK = 1024 * 1024
 
 TunnelFactory = Callable[[Path], AbstractAsyncContextManager[str]]
+
+
+async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
+    with open(path, "rb") as fh:
+        while chunk := fh.read(READ_CHUNK):
+            yield chunk
 
 
 class Instagram(Platform):
     name = "instagram"
     label = "Instagram"
-    refresh_margin = timedelta(days=10)  # el token largo dura 60 días; se renueva con tiempo
+    refresh_margin = timedelta(days=10)
     poll_interval = 20.0
     max_wait = 5 * 60.0
 
@@ -43,20 +58,24 @@ class Instagram(Platform):
             lambda path: open_tunnel(path, self.settings.cloudflared_path))
 
     @property
+    def version(self) -> str:
+        return self.settings.instagram_graph_version
+
+    @property
     def graph(self) -> str:
-        return f"{GRAPH}/{self.settings.instagram_graph_version}"
+        return f"{GRAPH}/{self.version}"
 
     # --- OAuth ---
     def authorize_url(self, state: str, verifier: str | None = None) -> str:
         params = {
             "client_id": self.settings.instagram_app_id,
+            "config_id": self.settings.instagram_config_id,
             "redirect_uri": self.settings.redirect_uri(self.name),
             "response_type": "code",
-            "scope": ",".join(SCOPES),
+            "override_default_response_type": "true",
             "state": state,
-            "enable_fb_login": "0",
         }
-        return f"{AUTH_URL}?{urlencode(params)}"
+        return f"{DIALOG}/{self.version}/dialog/oauth?{urlencode(params)}"
 
     def _check(self, resp: httpx.Response) -> dict:
         if resp.status_code >= 400:
@@ -73,90 +92,136 @@ class Instagram(Platform):
             raise PlatformError(msg, token_expired=expired)
         return resp.json()
 
+    async def _find_ig_account(self, token: str) -> tuple[str, str | None]:
+        """Devuelve (IG user id, username). Prueba varias formas porque depende de cómo esté armada la cuenta."""
+        if self.settings.instagram_user_id:
+            uid = self.settings.instagram_user_id
+            resp = await self.http.get(f"{self.graph}/{uid}", params={"fields": "username", "access_token": token})
+            return uid, (resp.json().get("username") if resp.status_code < 400 else None)
+        # 1) cuentas de IG asignadas directamente (system user / portfolio de negocio)
+        resp = await self.http.get(f"{self.graph}/me/assigned_instagram_accounts",
+                                   params={"fields": "id,username", "access_token": token})
+        if resp.status_code < 400:
+            items = resp.json().get("data") or []
+            if items:
+                return str(items[0]["id"]), items[0].get("username")
+        # 2) cuenta de IG vinculada a una página de Facebook
+        resp = await self.http.get(f"{self.graph}/me/accounts", params={
+            "fields": "name,instagram_business_account{id,username}", "access_token": token})
+        if resp.status_code < 400:
+            for page in resp.json().get("data") or []:
+                ig = page.get("instagram_business_account")
+                if ig and ig.get("id"):
+                    return str(ig["id"]), ig.get("username")
+        raise PlatformError(
+            "Me conecté a Meta, pero no encontré tu cuenta de Instagram. Revisá que la configuración de "
+            "Facebook Login for Business tenga tu cuenta de IG como asset, o poné su ID en INSTAGRAM_USER_ID "
+            "del .env y volvé a conectar.")
+
     async def exchange_code(self, code: str, verifier: str | None = None) -> dict:
-        code = code.split("#_")[0]
-        resp = await self.http.post(TOKEN_URL, data={
+        resp = await self.http.get(f"{self.graph}/oauth/access_token", params={
             "client_id": self.settings.instagram_app_id,
             "client_secret": self.settings.instagram_app_secret,
-            "grant_type": "authorization_code",
             "redirect_uri": self.settings.redirect_uri(self.name),
             "code": code,
         })
-        body = self._check(resp)
-        if isinstance(body.get("data"), list) and body["data"]:
-            body = body["data"][0]
-        short_token = body["access_token"]
-        # token corto (1 h) -> token largo (60 días)
-        resp = await self.http.get(f"{GRAPH}/access_token", params={
-            "grant_type": "ig_exchange_token",
-            "client_secret": self.settings.instagram_app_secret,
-            "access_token": short_token,
-        })
-        long = self._check(resp)
-        token = long["access_token"]
-        resp = await self.http.get(f"{self.graph}/me", params={
-            "fields": "user_id,username", "access_token": token})
-        me = self._check(resp)
+        tok = self._check(resp)
+        token, expires_in = tok["access_token"], tok.get("expires_in")
+        if expires_in and int(expires_in) < 7 * 86400:
+            # token de usuario corto -> largo (60 días). Un token de system user "Never" no trae expires_in.
+            long = await self._exchange_long_lived(token)
+            token, expires_in = long["access_token"], long.get("expires_in")
+        ig_id, username = await self._find_ig_account(token)
         fields = {
             "access_token": token,
             "refresh_token": None,
-            "expires_at": self.expires_in(long.get("expires_in")),
-            "account_id": str(me.get("user_id") or body.get("user_id") or me.get("id")),
-            "account_name": me.get("username"),
+            "expires_at": self.expires_in(expires_in),
+            "account_id": ig_id,
+            "account_name": username,
             "status": "conectada",
-            "extra": {"token_obtained_at": time.time()},
         }
         self.db.save_account(self.name, **fields)
         return fields
 
-    async def refresh(self, account: dict) -> dict:
-        resp = await self.http.get(f"{GRAPH}/refresh_access_token", params={
-            "grant_type": "ig_refresh_token", "access_token": account["access_token"]})
+    async def _exchange_long_lived(self, token: str) -> dict:
+        resp = await self.http.get(f"{self.graph}/oauth/access_token", params={
+            "grant_type": "fb_exchange_token",
+            "client_id": self.settings.instagram_app_id,
+            "client_secret": self.settings.instagram_app_secret,
+            "fb_exchange_token": token,
+        })
         if resp.status_code >= 400:
             raise PlatformError(api_error_message(resp, self.label))
-        body = resp.json()
-        return {"access_token": body["access_token"], "expires_at": self.expires_in(body.get("expires_in")),
-                "extra": {"token_obtained_at": time.time()}}
+        return resp.json()
 
-    def needs_refresh(self, account: dict) -> bool:
-        # Instagram solo deja renovar un token que tenga al menos 24 h
-        obtained = (account.get("extra") or {}).get("token_obtained_at")
-        if obtained and time.time() - obtained < 24 * 3600:
-            return False
-        return super().needs_refresh(account)
+    async def refresh(self, account: dict) -> dict:
+        body = await self._exchange_long_lived(account["access_token"])
+        return {"access_token": body["access_token"], "expires_at": self.expires_in(body.get("expires_in"))}
 
     # --- publicación ---
-    async def publish(self, job: dict, post: dict, on_status: StatusCallback) -> PublishResult:
-        token = await self.ensure_token()
-        account = self.db.get_account(self.name) or {}
-        ig_id = account.get("account_id") or "me"
-        path = Path(post["path"])
-        container_id: str | None = None
+    async def _wait_finished(self, container_id: str, token: str) -> None:
+        deadline = time.monotonic() + self.max_wait
+        while True:
+            resp = await self.http.get(f"{self.graph}/{container_id}", params={
+                "fields": "status_code,status", "access_token": token})
+            info = self._check(resp)
+            code = info.get("status_code")
+            if code == "FINISHED":
+                return
+            if code in ("ERROR", "EXPIRED"):
+                raise PlatformError(f"Instagram no pudo procesar el video: {info.get('status') or code}")
+            if time.monotonic() >= deadline:
+                raise PlatformError("Instagram tardó más de 5 minutos en procesar el video.")
+            await self.sleep(self.poll_interval)
 
+    async def _upload_resumable(self, ig_id: str, token: str, caption: str, path: Path,
+                                on_status: StatusCallback) -> str:
+        resp = await self.http.post(f"{self.graph}/{ig_id}/media", data={
+            "media_type": "REELS", "upload_type": "resumable", "caption": caption,
+            "share_to_feed": "true", "access_token": token,
+        })
+        container_id = self._check(resp)["id"]
+        size = path.stat().st_size
+        resp = await self.http.post(
+            f"{RUPLOAD}/{self.version}/{container_id}", content=_file_chunks(path),
+            headers={"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size),
+                     "Content-Length": str(size), "Content-Type": "application/octet-stream"},
+            timeout=httpx.Timeout(600, connect=30))
+        body = {}
+        try:
+            body = resp.json()
+        except ValueError:
+            pass
+        if resp.status_code >= 400 or not body.get("success"):
+            detail = body.get("debug_info", {}).get("message") if isinstance(body.get("debug_info"), dict) else None
+            raise PlatformError(f"Instagram: falló la subida del video ({detail or api_error_message(resp, self.label)}). "
+                                "Si se repite, probá el plan B: INSTAGRAM_UPLOAD=tunnel en el .env.")
+        await on_status(states.PROCESANDO)
+        await self._wait_finished(container_id, token)
+        return container_id
+
+    async def _upload_tunnel(self, ig_id: str, token: str, caption: str, path: Path,
+                             on_status: StatusCallback) -> str:
         async with self.tunnel_factory(path) as video_url:
             resp = await self.http.post(f"{self.graph}/{ig_id}/media", data={
-                "media_type": "REELS",
-                "video_url": video_url,
-                "caption": job.get("text") or "",
-                "share_to_feed": "true",
-                "access_token": token,
+                "media_type": "REELS", "video_url": video_url, "caption": caption,
+                "share_to_feed": "true", "access_token": token,
             })
             container_id = self._check(resp)["id"]
             await on_status(states.PROCESANDO)
-            deadline = time.monotonic() + self.max_wait
-            while True:
-                resp = await self.http.get(f"{self.graph}/{container_id}", params={
-                    "fields": "status_code,status", "access_token": token})
-                info = self._check(resp)
-                code = info.get("status_code")
-                if code == "FINISHED":
-                    break
-                if code in ("ERROR", "EXPIRED"):
-                    raise PlatformError(f"Instagram no pudo procesar el video: {info.get('status') or code}")
-                if time.monotonic() >= deadline:
-                    raise PlatformError("Instagram tardó más de 5 minutos en procesar el video.")
-                await self.sleep(self.poll_interval)
-        # acá el túnel ya está cerrado
+            await self._wait_finished(container_id, token)
+        return container_id  # acá el túnel ya está cerrado
+
+    async def publish(self, job: dict, post: dict, on_status: StatusCallback) -> PublishResult:
+        token = await self.ensure_token()
+        account = self.db.get_account(self.name) or {}
+        ig_id = account.get("account_id")
+        if not ig_id:
+            raise PlatformError("Falta el ID de la cuenta de Instagram: reconectá Instagram.", token_expired=True)
+        path = Path(post["path"])
+        caption = job.get("text") or ""
+        upload = self._upload_tunnel if self.settings.instagram_upload == "tunnel" else self._upload_resumable
+        container_id = await upload(ig_id, token, caption, path, on_status)
 
         resp = await self.http.post(f"{self.graph}/{ig_id}/media_publish", data={
             "creation_id": container_id, "access_token": token})
