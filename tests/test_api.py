@@ -176,3 +176,17 @@ def test_templates_validation(client):
     assert client.post("/api/templates", json={"name": "vacía", "text": "   "}).status_code == 400
     assert client.post("/api/templates", json={"name": "x" * 61, "text": "algo"}).status_code == 400
     assert client.post("/api/templates", json={"name": "larga", "text": "a" * 5001}).status_code == 400
+
+
+def test_metrics_endpoints(client):
+    up = upload(client)
+    r = client.post("/api/posts", json={"upload_id": up["upload_id"], "filename": up["filename"],
+                                        "targets": {"youtube": {"text": "x"}, "tiktok": {"text": "x"}}})
+    post = wait_final(client, r.json()["id"])
+    jobs = client.post(f"/api/posts/{post['id']}/metrics").json()["jobs"]
+    by = {j["platform"]: j for j in jobs}
+    assert by["youtube"]["metrics"]["views"] == 100 and by["youtube"]["metrics_at"]
+    assert by["tiktok"]["metrics"] is None  # TikTok sin vincular: no se pide
+    r = client.post(f"/api/jobs/{by['tiktok']['id']}/metrics")
+    assert r.status_code == 400 and "vincul" in r.json()["detail"]
+    assert client.put("/api/settings", json={"tiktok_metrics": True}).json()["tiktok_metrics"] is True

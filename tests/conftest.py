@@ -7,7 +7,7 @@ import pytest
 
 from app.config import Settings
 from app.db import Database
-from app.platforms.base import Platform, PlatformError, PublishResult
+from app.platforms.base import Metrics, Platform, PlatformError, PublishResult
 
 
 async def no_sleep(_seconds: float) -> None:
@@ -67,7 +67,11 @@ class FakePlatform(Platform):
         await on_status("procesando")
         if self.fail:
             raise PlatformError(f"{self.label}: falló a propósito")
-        return PublishResult("publicado", url=f"https://example.com/{self.name}/{job['id']}")
+        return PublishResult("publicado", url=f"https://example.com/{self.name}/{job['id']}",
+                             external_id=f"{self.name}-{job['id']}")
+
+    async def fetch_metrics(self, job):
+        return Metrics(views=100, likes=10, comments=1)
 
 
 @pytest.fixture

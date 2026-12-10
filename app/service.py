@@ -12,6 +12,8 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import httpx
+
 from app import db as st
 from app.db import Database, iso, now_utc, parse_iso
 from app.platforms.base import Platform, PlatformError, PublishResult
@@ -97,7 +99,8 @@ class Publisher:
                                finished_at=iso(now_utc()))
         else:
             self.db.update_job(job_id, status=result.status, url=result.url, note=result.note,
-                               external_id=result.external_id, error=None, finished_at=iso(now_utc()))
+                               external_id=result.external_id, metrics_id=result.metrics_id,
+                               error=None, finished_at=iso(now_utc()))
         self.cleanup_upload(post["id"])
 
     def cleanup_upload(self, post_id: int) -> None:
@@ -143,6 +146,63 @@ class Publisher:
         if not job or job["status"] != st.LISTO_PARA_SUBIR:
             raise ValueError("Ese trabajo no está esperando subida manual.")
         self.db.update_job(job_id, status=st.PUBLICADO, note="Subido a mano (confirmado por vos).")
+
+    # --- métricas ---
+    @staticmethod
+    def has_metrics_id(job: dict) -> bool:
+        if job["platform"] == "tiktok":
+            return bool(job.get("metrics_id"))
+        return bool(job.get("metrics_id") or job.get("external_id"))
+
+    def metrics_ready(self, job: dict) -> bool:
+        """¿Se le pueden pedir métricas? Solo a lo publicado y con id del video."""
+        return job["status"] == st.PUBLICADO and self.has_metrics_id(job)
+
+    async def refresh_metrics(self, job_id: int) -> dict:
+        """Pide los números a la red y los guarda. Si falla, guarda el error y conserva los anteriores."""
+        job = self.db.get_job(job_id)
+        if not job:
+            raise ValueError("No existe ese trabajo.")
+        if not self.metrics_ready(job):
+            if job["platform"] == "tiktok" and job["status"] in (st.BORRADOR_ENVIADO, st.PUBLICADO,
+                                                                  st.LISTO_PARA_SUBIR):
+                raise ValueError("Primero vinculá el video: pegá el link del TikTok publicado.")
+            raise ValueError("Solo hay métricas de publicaciones ya publicadas.")
+        previous = job.get("metrics") or {}
+        try:
+            metrics = (await self.platforms[job["platform"]].fetch_metrics(job)).as_dict()
+            metrics["error"] = None
+        except (PlatformError, httpx.HTTPError) as exc:
+            msg = exc.message if isinstance(exc, PlatformError) else f"No pude conectar con la red ({exc!r})"
+            metrics = {**previous, "error": msg}
+            self.db.update_job(job_id, metrics=metrics)
+        else:
+            self.db.update_job(job_id, metrics=metrics, metrics_at=iso(now_utc()))
+        return self.db.get_job(job_id) or {}
+
+    async def refresh_post_metrics(self, post_id: int) -> list[dict]:
+        jobs = [j for j in self.db.jobs_for_post(post_id) if self.metrics_ready(j)]
+        await asyncio.gather(*(self.refresh_metrics(j["id"]) for j in jobs))
+        return self.db.jobs_for_post(post_id)
+
+    async def link_tiktok(self, job_id: int, link: str) -> dict:
+        """Asocia un borrador (o subida manual) de TikTok con el video ya publicado, para ver métricas."""
+        job = self.db.get_job(job_id)
+        if not job or job["platform"] != "tiktok":
+            raise ValueError("Solo se puede vincular un trabajo de TikTok.")
+        if job["status"] not in (st.BORRADOR_ENVIADO, st.LISTO_PARA_SUBIR, st.PUBLICADO):
+            raise ValueError("Ese trabajo todavía no se subió a TikTok.")
+        platform = self.platforms["tiktok"]
+        video_id = await platform.resolve_link(link)  # type: ignore[attr-defined]
+        account = self.db.get_account("tiktok") or {}
+        url = link.strip() if link.strip().startswith("http") else None
+        if not url and account.get("account_name"):
+            url = f"https://www.tiktok.com/@{account['account_name']}/video/{video_id}"
+        fields: dict = {"metrics_id": video_id, "status": st.PUBLICADO, "url": url or job.get("url")}
+        if job["status"] != st.PUBLICADO:
+            fields["note"] = "Publicado desde la app de TikTok (vinculado por link)."
+        self.db.update_job(job_id, **fields)
+        return await self.refresh_metrics(job_id)
 
     # --- scheduler ---
     def run_due(self, now: datetime | None = None) -> list[int]:

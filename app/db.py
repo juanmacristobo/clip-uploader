@@ -73,6 +73,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tiktok_mode": "borrador",  # borrador | manual | directo
     "youtube_shorts_tag": True,
     "delete_uploads_when_done": False,
+    "tiktok_metrics": False,  # pedir el permiso video.list para ver métricas de TikTok
+}
+
+# Columnas que se agregaron después de la v1 (se crean solas en bases viejas)
+MIGRATIONS = {
+    "jobs": {
+        "thumbnail": "TEXT",          # miniatura elegida para YouTube
+        "metrics": "TEXT",            # JSON: {"views", "likes", "comments", "shares", "error", "note"}
+        "metrics_at": "TEXT",         # cuándo se actualizaron por última vez
+        "metrics_id": "TEXT",         # id del video en la red para pedir métricas (si difiere de external_id)
+    },
 }
 
 # Estados de un trabajo
@@ -121,14 +132,15 @@ class Database:
         self._lock = threading.RLock()
         with self._lock:
             self._conn.executescript(SCHEMA)
-            self._add_missing_columns()
+            self._migrate()
             self._conn.commit()
 
-    def _add_missing_columns(self) -> None:
-        """Bases creadas con una versión anterior: agrega las columnas nuevas sin borrar nada."""
-        have = {r[1] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "thumbnail" not in have:
-            self._conn.execute("ALTER TABLE jobs ADD COLUMN thumbnail TEXT")
+    def _migrate(self) -> None:
+        for table, cols in MIGRATIONS.items():
+            have = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col, decl in cols.items():
+                if col not in have:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     # --- helpers ---
     def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:
@@ -239,14 +251,23 @@ class Database:
         )
         return int(cur.lastrowid)
 
+    @staticmethod
+    def _job_row(job: dict | None) -> dict | None:
+        if job is not None:
+            job["metrics"] = json.loads(job.get("metrics") or "null")
+        return job
+
     def get_job(self, job_id: int) -> dict | None:
-        return self.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        return self._job_row(self.one("SELECT * FROM jobs WHERE id = ?", (job_id,)))
 
     def jobs_for_post(self, post_id: int) -> list[dict]:
-        return self.all("SELECT * FROM jobs WHERE post_id = ? ORDER BY id", (post_id,))
+        rows = self.all("SELECT * FROM jobs WHERE post_id = ? ORDER BY id", (post_id,))
+        return [self._job_row(r) for r in rows]
 
     def update_job(self, job_id: int, **fields: Any) -> None:
         fields["updated_at"] = iso(now_utc())
+        if "metrics" in fields and not isinstance(fields["metrics"], (str, type(None))):
+            fields["metrics"] = json.dumps(fields["metrics"])
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*fields.values(), job_id))
 

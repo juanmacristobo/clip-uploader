@@ -14,6 +14,16 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" }) : "";
 
+const fmtNum = (n) => (n === null || n === undefined) ? "–" : Number(n).toLocaleString("es-AR");
+const METRIC_ICONS = [["views", "👁", "vistas"], ["likes", "♥", "likes"], ["comments", "💬", "comentarios"], ["shares", "↗", "compartidos"]];
+function metricsHtml(m) {
+  if (!m) return "";
+  return METRIC_ICONS.filter(([k]) => m[k] !== null && m[k] !== undefined)
+    .map(([k, icon, label]) => `<span class="metric" title="${label}">${icon} ${fmtNum(m[k])}</span>`).join("");
+}
+const canMetrics = (j) => j.status === "publicado" && (j.platform === "tiktok" ? !!j.metrics_id : !!(j.metrics_id || j.external_id));
+const needsLink = (j) => j.platform === "tiktok" && !j.metrics_id && ["borrador_enviado", "listo_para_subir", "publicado"].includes(j.status);
+
 let state = { status: null, upload: null, edited: {}, refreshTimer: null, templates: [], thumb: newThumb() };
 // Miniatura de YouTube: auto (la elige YouTube) | frame (un segundo del clip) | image (imagen tuya)
 function newThumb() { return { mode: "auto", time: null, file: null, url: null }; }
@@ -293,7 +303,7 @@ async function loadHistory() {
     <div class="post" data-id="${p.id}">
       <div class="post-head"><strong>${esc(p.filename)}</strong><span class="muted">${fmtDate(p.created_at)}${p.scheduled_at ? " · programada para " + fmtDate(p.scheduled_at) : ""}</span></div>
       <div class="post-text">${esc(p.base_text) || "<em>(sin texto)</em>"}</div>
-      <div class="chips">${p.jobs.map((j) => `<span class="chip s-${j.status}">${NETS[j.platform].short}: ${STATUS_LABEL[j.status]}${j.late ? " (tarde)" : ""}</span>
+      <div class="chips">${p.jobs.map((j) => `<span class="chip s-${j.status}">${NETS[j.platform].short}: ${STATUS_LABEL[j.status]}${j.late ? " (tarde)" : ""}${j.metrics && j.metrics.views != null ? ` · 👁 ${fmtNum(j.metrics.views)}` : ""}</span>
         ${j.url && j.status !== "listo_para_subir" ? `<a class="chip" href="${esc(j.url)}" target="_blank" rel="noopener">ver ↗</a>` : ""}`).join("")}</div>
     </div>`).join("") : `<p class="muted">No hay publicaciones${filter !== "todas" ? " con ese filtro" : " todavía"}.</p>`;
   document.querySelectorAll(".post").forEach((el) => (el.onclick = (e) => {
@@ -314,7 +324,9 @@ async function loadDetail(id) {
     <p class="muted">Creada ${fmtDate(post.created_at)}${post.scheduled_at ? " · programada para " + fmtDate(post.scheduled_at) : ""}</p>
     <p style="white-space:pre-wrap">${esc(post.base_text)}</p>
     <div id="jobs"></div>
-    ${hasError ? `<div class="actions"><button class="primary" id="retry">Reintentar las que fallaron</button></div>` : ""}`;
+    ${hasError || post.jobs.some(canMetrics) ? `<div class="actions">
+      ${hasError ? `<button class="primary" id="retry">Reintentar las que fallaron</button>` : ""}
+      ${post.jobs.some(canMetrics) ? `<button class="secondary" id="refresh-metrics">Actualizar métricas</button>` : ""}</div>` : ""}`;
   const box = $("#jobs");
   for (const j of post.jobs) {
     const el = $("#tpl-job").content.cloneNode(true);
@@ -325,6 +337,18 @@ async function loadDetail(id) {
     if (j.error) parts.push(`<div class="error-msg">${esc(j.error)}</div>`);
     if (j.note) parts.push(`<div class="muted">${esc(j.note)}</div>`);
     if (j.url && j.status !== "listo_para_subir") parts.push(`<div><a href="${esc(j.url)}" target="_blank" rel="noopener">Ver publicación ↗</a></div>`);
+    if (j.metrics || canMetrics(j)) {
+      const m = j.metrics || {};
+      parts.push(`<div class="metrics">${metricsHtml(m) || '<span class="muted">Sin métricas todavía.</span>'}
+        ${j.metrics_at ? `<span class="muted">actualizado ${fmtDate(j.metrics_at)}</span>` : ""}
+        ${canMetrics(j) ? `<button class="small" data-act="metrics" data-id="${j.id}">↻ Actualizar</button>` : ""}</div>`);
+      if (m.note) parts.push(`<div class="muted">${esc(m.note)}</div>`);
+      if (m.error) parts.push(`<div class="error-msg">${esc(m.error)}</div>`);
+    }
+    if (needsLink(j)) {
+      parts.push(`<div class="actions"><input type="url" data-link="${j.id}" placeholder="Pegá el link del TikTok publicado" style="flex:1;min-width:14rem">
+        <button class="small" data-act="link" data-id="${j.id}">Vincular para ver métricas</button></div>`);
+    }
     const btns = [];
     if (j.status === "programado") {
       btns.push(`<input type="datetime-local" data-resched="${j.id}" style="width:auto">`,
@@ -341,6 +365,11 @@ async function loadDetail(id) {
     box.appendChild(el);
   }
   box.querySelectorAll("button[data-act]").forEach((b) => (b.onclick = () => jobAction(b.dataset.act, Number(b.dataset.id), post)));
+  if ($("#refresh-metrics")) $("#refresh-metrics").onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = "Actualizando…";
+    try { await api(`/api/posts/${id}/metrics`, { method: "POST" }); } catch (err) { banner(esc(err.message), "err"); }
+    loadDetail(id);
+  };
   if ($("#retry")) $("#retry").onclick = async () => { await api(`/api/posts/${id}/retry`, { method: "POST" }); loadDetail(id); };
   clearInterval(state.refreshTimer);
   if (post.jobs.some((j) => ACTIVE.has(j.status))) state.refreshTimer = setTimeout(() => loadDetail(id), 3000);
@@ -360,6 +389,16 @@ async function jobAction(act, id, post) {
       catch { banner("No pude copiar el texto: copialo de texto.txt en la carpeta.", "err"); }
       window.open("https://www.tiktok.com/upload", "_blank", "noopener");
       return;
+    }
+    if (act === "metrics") {
+      const b = $(`button[data-act="metrics"][data-id="${id}"]`); if (b) { b.disabled = true; b.textContent = "Actualizando…"; }
+      await api(`/api/jobs/${id}/metrics`, { method: "POST" });
+    }
+    if (act === "link") {
+      const v = $(`[data-link="${id}"]`).value.trim();
+      if (!v) return banner("Pegá el link del video de TikTok (Compartir → Copiar link).", "err");
+      await api(`/api/jobs/${id}/link`, { method: "POST", body: JSON.stringify({ link: v }) });
+      banner("Video vinculado ✓", "ok");
     }
     if (act === "folder") { await api(`/api/jobs/${id}/open-folder`, { method: "POST" }); return; }
     if (act === "confirm") await api(`/api/jobs/${id}/confirm`, { method: "POST" });
@@ -400,6 +439,7 @@ async function loadSettings() {
   const f = $("#settings-form");
   f.querySelectorAll("input[name=tiktok_mode]").forEach((r) => (r.checked = r.value === s.settings.tiktok_mode));
   f.youtube_shorts_tag.checked = !!s.settings.youtube_shorts_tag;
+  f.tiktok_metrics.checked = !!s.settings.tiktok_metrics;
   f.delete_uploads_when_done.checked = !!s.settings.delete_uploads_when_done;
   $("#tools").innerHTML = `
     <li>${s.tools.ffprobe ? "✓" : "✗"} ffprobe (FFmpeg) ${s.tools.ffprobe ? "" : "— no lo encuentro: instalalo (T4)"}</li>
@@ -410,6 +450,7 @@ $("#settings-form").addEventListener("change", async () => {
   await api("/api/settings", { method: "PUT", body: JSON.stringify({
     tiktok_mode: f.querySelector("input[name=tiktok_mode]:checked")?.value,
     youtube_shorts_tag: f.youtube_shorts_tag.checked,
+    tiktok_metrics: f.tiktok_metrics.checked,
     delete_uploads_when_done: f.delete_uploads_when_done.checked }) });
   const ok = $("#settings-saved"); ok.hidden = false; setTimeout(() => (ok.hidden = true), 1500);
 });

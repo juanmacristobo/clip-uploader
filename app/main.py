@@ -70,8 +70,13 @@ class TemplateIn(BaseModel):
     text: str
 
 
+class LinkIn(BaseModel):
+    link: str
+
+
 class SettingsIn(BaseModel):
     tiktok_mode: str | None = None
+    tiktok_metrics: bool | None = None
     youtube_shorts_tag: bool | None = None
     delete_uploads_when_done: bool | None = None
 
@@ -343,6 +348,31 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return db.get_job(job_id)
+
+    # --- métricas ---
+    @app.post("/api/jobs/{job_id}/metrics")
+    async def job_metrics(job_id: int):
+        job_or_404(job_id)
+        try:
+            return await publisher.refresh_metrics(job_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/posts/{post_id}/metrics")
+    async def post_metrics(post_id: int):
+        if not db.get_post(post_id):
+            raise HTTPException(404, "No existe esa publicación.")
+        return {"jobs": await publisher.refresh_post_metrics(post_id)}
+
+    @app.post("/api/jobs/{job_id}/link")
+    async def link_job(job_id: int, body: LinkIn):
+        job_or_404(job_id)
+        try:
+            return await publisher.link_tiktok(job_id, body.link)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except PlatformError as exc:
+            raise HTTPException(400, exc.message) from exc
 
     @app.post("/api/jobs/{job_id}/open-folder")
     async def open_folder(job_id: int):

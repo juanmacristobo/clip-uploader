@@ -5,6 +5,7 @@ Cada red (Instagram, YouTube, TikTok) implementa lo mismo:
 - `exchange_code`: cambia el código que devuelve la red por tokens y guarda la cuenta.
 - `refresh`: renueva el token de acceso antes de que venza.
 - `publish`: publica un trabajo y devuelve el resultado.
+- `fetch_metrics`: trae vistas, likes, comentarios (y compartidos si la red lo da) de lo publicado.
 Así se pueden probar y reintentar por separado.
 """
 from __future__ import annotations
@@ -28,6 +29,28 @@ class PublishResult:
     url: str | None = None
     external_id: str | None = None
     note: str | None = None
+    metrics_id: str | None = None  # id del video para métricas, si no es external_id
+
+
+@dataclass
+class Metrics:
+    """Números de una publicación. None = la red no lo informa (o falta permiso)."""
+    views: int | None = None
+    likes: int | None = None
+    comments: int | None = None
+    shares: int | None = None
+    note: str | None = None  # aviso, p. ej. "las vistas necesitan otro permiso"
+
+    def as_dict(self) -> dict:
+        return {"views": self.views, "likes": self.likes, "comments": self.comments,
+                "shares": self.shares, "note": self.note}
+
+
+def to_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class PlatformError(Exception):
@@ -120,6 +143,11 @@ class Platform:
 
     # --- publicación ---
     async def publish(self, job: dict, post: dict, on_status: StatusCallback) -> PublishResult:
+        raise NotImplementedError
+
+    # --- métricas ---
+    async def fetch_metrics(self, job: dict) -> Metrics:
+        """`job` trae `metrics_id` o `external_id` con el id del video en la red."""
         raise NotImplementedError
 
     async def aclose(self) -> None:

@@ -107,3 +107,5 @@ button.secondary, button.small { color: var(--ink); }
 .thumb-frame span { min-width: 3.5rem; text-align: right; font-variant-numeric: tabular-nums; }
 .thumb-preview { display: block; max-height: 260px; max-width: 100%; margin: .6rem 0; border-radius: 10px; border: 1px solid var(--line); background: #000; }
 .thumb-help { font-size: .85rem; }
+.metrics { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-top: .4rem; }
+.metric { font-variant-numeric: tabular-nums; font-weight: 600; }

@@ -15,6 +15,12 @@ Publicar (paso a paso):
    - Plan B (`INSTAGRAM_UPLOAD=tunnel`): se abre el túnel temporal y se pasa la URL en `video_url`.
 2. Consultar `status_code` hasta FINISHED (o ERROR).
 3. `media_publish` con `creation_id`: el Reel sale publicado. Después se pide el `permalink`.
+
+Métricas (paso a paso):
+1. `/<MEDIA_ID>?fields=like_count,comments_count`: alcanza con `instagram_basic`.
+2. `/<MEDIA_ID>/insights?metric=views,shares`: necesita además `instagram_manage_insights`
+   (y `pages_read_engagement`) en la configuración de Facebook Login for Business.
+   Si falta, se muestran likes y comentarios y un aviso para agregar el permiso.
 """
 from __future__ import annotations
 
@@ -30,7 +36,15 @@ from urllib.parse import urlencode
 import httpx
 
 from app import db as states
-from app.platforms.base import Platform, PlatformError, PublishResult, StatusCallback, api_error_message
+from app.platforms.base import (
+    Metrics,
+    Platform,
+    PlatformError,
+    PublishResult,
+    StatusCallback,
+    api_error_message,
+    to_int,
+)
 from app.tunnel import open_tunnel
 
 log = logging.getLogger(__name__)
@@ -263,3 +277,32 @@ class Instagram(Platform):
 
     def tunnel_available(self) -> bool:
         return shutil.which(self.settings.cloudflared_path) is not None
+
+    async def fetch_metrics(self, job: dict) -> Metrics:
+        media_id = job.get("metrics_id") or job.get("external_id")
+        if not media_id:
+            raise PlatformError("No tengo el id del Reel de Instagram.")
+        token = await self.ensure_token()
+        resp = await self.http.get(f"{self.graph}/{media_id}", params={
+            "fields": "like_count,comments_count", "access_token": token})
+        basic = self._check(resp)
+        metrics = Metrics(likes=to_int(basic.get("like_count")), comments=to_int(basic.get("comments_count")))
+        resp = await self.http.get(f"{self.graph}/{media_id}/insights", params={
+            "metric": "views,shares", "access_token": token})
+        if resp.status_code >= 400:
+            msg = api_error_message(resp, self.label)
+            log.info("Instagram insights no disponibles: %s", msg)
+            metrics.note = ("Las vistas y compartidos necesitan el permiso instagram_manage_insights: "
+                            "agregalo en la configuración de Facebook Login for Business y reconectá "
+                            f"Instagram. ({msg})")
+            return metrics
+        for item in resp.json().get("data") or []:
+            values = item.get("values") or []
+            value = to_int(values[0].get("value")) if values else None
+            if item.get("name") == "views":
+                metrics.views = value
+            elif item.get("name") == "shares":
+                metrics.shares = value
+        if metrics.views is None:
+            metrics.note = "Instagram todavía no informa vistas (puede tardar hasta 48 h)."
+        return metrics

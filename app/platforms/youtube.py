@@ -5,7 +5,8 @@ Flujo (paso a paso):
    YouTube responde con una dirección de subida (header Location).
 2. PUT del archivo a esa dirección, en partes de 8 MB. Mientras falta, YouTube responde 308;
    al terminar responde 200/201 con el id del video.
-3. Si la publicación está programada, se manda privacyStatus=private + publishAt: YouTube la hace
+3. Métricas: `videos.list?part=statistics` con el permiso youtube.readonly (ya se pide al conectar).
+4. Si la publicación está programada, se manda privacyStatus=private + publishAt: YouTube la hace
    pública sola a esa hora (programación nativa), aunque la app esté apagada.
 4. Si elegiste miniatura: se espera a que YouTube termine de procesar el video
    (processingDetails.processingStatus = succeeded; la doc de thumbnails.set lo pide para Shorts)
@@ -24,7 +25,8 @@ import httpx
 
 from app import db as states
 from app.db import now_utc, parse_iso
-from app.platforms.base import Platform, PlatformError, PublishResult, StatusCallback, api_error_message
+from app.platforms.base import (Metrics, Platform, PlatformError, PublishResult, StatusCallback,
+                                api_error_message, to_int)
 from app.thumbnail import content_type
 
 log = logging.getLogger(__name__)
@@ -239,3 +241,25 @@ class YouTube(Platform):
         if "uploadRateLimitExceeded" in resp.text:
             return "No se pudo poner la miniatura: subiste muchas miniaturas seguidas; probá más tarde desde YouTube Studio."
         return f"No se pudo poner la miniatura: {msg}"
+
+    async def fetch_metrics(self, job: dict) -> Metrics:
+        video_id = job.get("metrics_id") or job.get("external_id")
+        if not video_id:
+            raise PlatformError("No tengo el id del video de YouTube.")
+        token = await self.ensure_token()
+        resp = await self.http.get(f"{API}/videos", params={"part": "statistics", "id": video_id},
+                                   headers={"Authorization": f"Bearer {token}"})
+        if resp.status_code == 403 and "insufficient" in resp.text.lower():
+            raise PlatformError("YouTube: falta el permiso de lectura (youtube.readonly). "
+                                "Desconectá y volvé a conectar YouTube.")
+        if resp.status_code >= 400:
+            self._raise(resp)
+        items = resp.json().get("items") or []
+        if not items:
+            raise PlatformError("YouTube no encontró el video (¿lo borraste o es de otro canal?).")
+        stats = items[0].get("statistics") or {}
+        note = None
+        if "likeCount" not in stats:
+            note = "El video tiene los likes ocultos."
+        return Metrics(views=to_int(stats.get("viewCount")), likes=to_int(stats.get("likeCount")),
+                       comments=to_int(stats.get("commentCount")), note=note)

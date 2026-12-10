@@ -74,6 +74,14 @@ La primera vez `uv` descarga lo que necesita (tarda un minuto). Después se abre
   - *Manual*: la app no llama a TikTok. Deja el video y el texto en `data/para-tiktok/publicacion-N/`; desde el detalle tocás "Copiar texto y abrir TikTok", lo subís a mano y después "Ya lo subí".
   - *Directo* (avanzado): publica solo, pero sin auditoría de TikTok sale privado (solo vos lo ves). Si lo activás, reconectá TikTok.
 
+### Métricas (vistas, likes, comentarios)
+
+En el detalle de cada publicación, cada red publicada muestra 👁 vistas, ♥ likes, 💬 comentarios y ↗ compartidos (si la red los da). Se actualizan cuando tocás **↻ Actualizar** (una red) o **Actualizar métricas** (todas). Las vistas también aparecen en el Historial.
+
+- **YouTube:** usa el permiso `youtube.readonly`, que ya se pide al conectar. No hay que hacer nada.
+- **Instagram:** likes y comentarios salen con el permiso que ya tenés (`instagram_basic`). Para **vistas y compartidos** hace falta `instagram_manage_insights` (y `pages_read_engagement`): agregalos en la configuración de *Facebook Login for Business* de tu app de Meta y reconectá Instagram. Instagram puede tardar hasta 48 h en informar vistas.
+- **TikTok:** hace falta el permiso `video.list`. Pasos: 1) en el portal de TikTok for Developers agregá el scope `video.list` a la app (sandbox); 2) en **Ajustes** activá *Métricas de TikTok*; 3) reconectá TikTok. Como un borrador no tiene id de video hasta que lo publicás desde el celular, en el detalle pegás el link del TikTok publicado y tocás **Vincular para ver métricas**.
+
 ### Programación
 
 - YouTube usa su programación propia.
