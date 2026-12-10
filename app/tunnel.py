@@ -25,15 +25,18 @@ from typing import AsyncIterator, Callable
 
 import httpx
 
+from app.platforms.base import PlatformError
+
 log = logging.getLogger(__name__)
 
 MAX_LIFETIME_SECONDS = 15 * 60
-URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+URL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 CHUNK = 256 * 1024
 
 
-class TunnelError(Exception):
-    pass
+class TunnelError(PlatformError):
+    def __init__(self, message: str):
+        super().__init__("Instagram (túnel): " + message)
 
 
 class OneFileServer:
@@ -152,13 +155,13 @@ class CloudflaredProcess:
         self._found = threading.Event()
         self._lines: list[str] = []
 
-    def start(self, timeout: float = 45) -> str:
+    def start(self, timeout: float = 90) -> str:
         flags = 0
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             flags = subprocess.CREATE_NO_WINDOW  # Windows: sin ventana de consola
         try:
             self.proc = subprocess.Popen(
-                [self.binary, "tunnel", "--no-autoupdate", "--url", self.local_url],
+                [self.binary, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", self.local_url],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", creationflags=flags,
             )
@@ -167,10 +170,14 @@ class CloudflaredProcess:
                 "No encontré cloudflared. Instalalo (tarea T4) o poné la ruta en CLOUDFLARED_PATH del .env."
             ) from exc
         threading.Thread(target=self._read, daemon=True).start()
-        if not self._found.wait(timeout):
+        deadline = time.monotonic() + timeout
+        while not self._found.wait(0.5):
+            if self.proc.poll() is not None or time.monotonic() >= deadline:
+                break
+        if not self._found.is_set():
+            time.sleep(0.3)  # dejar que el lector junte las últimas líneas
             self.stop()
-            tail = " | ".join(self._lines[-5:])
-            raise TunnelError(f"cloudflared no devolvió una dirección pública a tiempo. {tail}")
+            raise TunnelError(f"cloudflared no devolvió una dirección pública en {int(timeout)} s. {self.diagnostic()}")
         assert self.public_url
         return self.public_url
 
@@ -184,6 +191,16 @@ class CloudflaredProcess:
                 if m:
                     self.public_url = m.group(0)
                     self._found.set()
+
+    def diagnostic(self) -> str:
+        """Las líneas útiles de la salida de cloudflared (errores), sin el texto legal del principio."""
+        errors = [ln for ln in self._lines if " ERR " in f" {ln} " or "error" in ln.lower()]
+        if self.proc and self.proc.poll() is not None:
+            errors.append(f"(cloudflared se cerró con código {self.proc.returncode})")
+        if not errors:
+            errors = [ln for ln in self._lines[-3:] if "Thank you for trying" not in ln]
+        text = " | ".join(errors[-4:])
+        return f"Detalle: {text[:400]}" if text else "cloudflared no mostró ningún error."
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -229,7 +246,7 @@ class Tunnel:
         self.server.stop()
 
 
-async def wait_until_reachable(url: str, timeout: float = 60) -> None:
+async def wait_until_reachable(url: str, timeout: float = 90) -> None:
     """Los túneles rápidos tardan unos segundos en responder: esperamos a que la URL dé 200."""
     deadline = time.monotonic() + timeout
     last = ""

@@ -84,3 +84,30 @@ def test_missing_cloudflared_gives_clear_error(video):
     t = Tunnel(video, cloudflared="no-existe-cloudflared-xyz")
     with pytest.raises(TunnelError, match="cloudflared"):
         t.open()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="script de prueba POSIX")
+def test_cloudflared_failure_shows_useful_error(video, tmp_path):
+    script = tmp_path / "cloudflared"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import sys
+        print("INF Thank you for trying Cloudflare Tunnel. Doing so, without a Cloudflare account...", file=sys.stderr)
+        print("INF Requesting new quick Tunnel on trycloudflare.com...", file=sys.stderr)
+        print("ERR failed to request quick Tunnel: Post \\"https://api.trycloudflare.com/tunnel\\": dial tcp: i/o timeout", file=sys.stderr)
+        sys.exit(1)
+        """))
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    t = Tunnel(video, cloudflared=str(script))
+    with pytest.raises(TunnelError) as exc:
+        t.open()
+    msg = exc.value.message
+    assert "failed to request quick Tunnel" in msg and "Thank you" not in msg
+    assert "código 1" in msg
+    assert t.server.token is None
+
+
+def test_url_regex_handles_box_line():
+    from app.tunnel import URL_RE
+    line = "2026-12-10T03:33:40Z INF |  https://Some-Words-Here.trycloudflare.com                    |"
+    assert URL_RE.search(line).group(0) == "https://Some-Words-Here.trycloudflare.com"
