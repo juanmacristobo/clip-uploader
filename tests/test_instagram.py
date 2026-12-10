@@ -80,12 +80,38 @@ async def test_resumable_happy_path(ig, db, video, tunnel):
 
 
 @respx.mock
-async def test_resumable_upload_failure(ig, db, video):
+async def test_resumable_failure_without_cloudflared_explains_plan_b(ig, db, video, monkeypatch):
+    monkeypatch.setattr(ig, "tunnel_available", lambda: False)
     respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
     respx.post(f"{RUP}/C1").mock(return_value=httpx.Response(400, json={
         "debug_info": {"retriable": False, "type": "ProcessingFailedError", "message": "Request processing failed"}}))
-    with pytest.raises(PlatformError, match="Request processing failed"):
+    with pytest.raises(PlatformError, match="Request processing failed.*cloudflared"):
         await ig.publish({"text": ""}, make_post(db, video), await collect([]))
+
+
+@respx.mock
+async def test_resumable_failure_falls_back_to_tunnel(ig, db, video, tunnel, monkeypatch):
+    monkeypatch.setattr(ig, "tunnel_available", lambda: True)
+    create = respx.post(f"{G}/1784/media").mock(side_effect=[
+        httpx.Response(200, json={"id": "C0"}), httpx.Response(200, json={"id": "C1"})])
+    respx.post(f"{RUP}/C0").mock(return_value=httpx.Response(400, json={
+        "debug_info": {"retriable": False, "message": "Request processing failed"}}))
+    mock_finish_and_publish()
+    res = await ig.publish({"text": "x"}, make_post(db, video), await collect([]))
+    assert res.status == "publicado" and "túnel" in res.note
+    assert "video_url" in parse_qs(create.calls[1].request.content.decode())
+    assert tunnel.opened == 1 and tunnel.closed == 1
+
+
+@respx.mock
+async def test_resumable_uses_returned_uri(ig, db, video):
+    respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={
+        "id": "C1", "uri": "https://rupload.facebook.com/ig-api-upload/v25.0/C1"}))
+    up = respx.post("https://rupload.facebook.com/ig-api-upload/v25.0/C1").mock(
+        return_value=httpx.Response(200, json={"success": True}))
+    mock_finish_and_publish()
+    await ig.publish({"text": ""}, make_post(db, video), await collect([]))
+    assert up.called
 
 
 @respx.mock

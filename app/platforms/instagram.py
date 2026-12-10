@@ -18,6 +18,8 @@ Publicar (paso a paso):
 """
 from __future__ import annotations
 
+import logging
+import shutil
 import time
 from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
@@ -31,10 +33,16 @@ from app import db as states
 from app.platforms.base import Platform, PlatformError, PublishResult, StatusCallback, api_error_message
 from app.tunnel import open_tunnel
 
+log = logging.getLogger(__name__)
+
 GRAPH = "https://graph.facebook.com"
 RUPLOAD = "https://rupload.facebook.com/ig-api-upload"
 DIALOG = "https://www.facebook.com"
 READ_CHUNK = 1024 * 1024
+
+class ResumableUploadError(PlatformError):
+    """La subida directa a rupload falló (se puede intentar el plan B del túnel)."""
+
 
 TunnelFactory = Callable[[Path], AbstractAsyncContextManager[str]]
 
@@ -180,12 +188,15 @@ class Instagram(Platform):
             "media_type": "REELS", "upload_type": "resumable", "caption": caption,
             "share_to_feed": "true", "access_token": token,
         })
-        container_id = self._check(resp)["id"]
+        created = self._check(resp)
+        container_id = created["id"]
+        # Meta recomienda usar la dirección `uri` que devuelve, en vez de armarla a mano
+        upload_url = created.get("uri") or f"{RUPLOAD}/{self.version}/{container_id}"
         size = path.stat().st_size
         resp = await self.http.post(
-            f"{RUPLOAD}/{self.version}/{container_id}", content=_file_chunks(path),
+            upload_url, content=_file_chunks(path),
             headers={"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size),
-                     "Content-Length": str(size), "Content-Type": "application/octet-stream"},
+                     "Content-Length": str(size)},
             timeout=httpx.Timeout(600, connect=30))
         body = {}
         try:
@@ -194,8 +205,8 @@ class Instagram(Platform):
             pass
         if resp.status_code >= 400 or not body.get("success"):
             detail = body.get("debug_info", {}).get("message") if isinstance(body.get("debug_info"), dict) else None
-            raise PlatformError(f"Instagram: falló la subida del video ({detail or api_error_message(resp, self.label)}). "
-                                "Si se repite, probá el plan B: INSTAGRAM_UPLOAD=tunnel en el .env.")
+            raise ResumableUploadError(
+                f"Instagram: falló la subida directa del video ({detail or api_error_message(resp, self.label)}).")
         await on_status(states.PROCESANDO)
         await self._wait_finished(container_id, token)
         return container_id
@@ -220,8 +231,22 @@ class Instagram(Platform):
             raise PlatformError("Falta el ID de la cuenta de Instagram: reconectá Instagram.", token_expired=True)
         path = Path(post["path"])
         caption = job.get("text") or ""
-        upload = self._upload_tunnel if self.settings.instagram_upload == "tunnel" else self._upload_resumable
-        container_id = await upload(ig_id, token, caption, path, on_status)
+        note = None
+        if self.settings.instagram_upload == "tunnel":
+            container_id = await self._upload_tunnel(ig_id, token, caption, path, on_status)
+        else:
+            try:
+                container_id = await self._upload_resumable(ig_id, token, caption, path, on_status)
+            except ResumableUploadError as exc:
+                if not self.tunnel_available():
+                    raise PlatformError(
+                        exc.message + " Plan B: instalá cloudflared (en PowerShell: "
+                        "winget install --id Cloudflare.cloudflared), reiniciá la app y tocá Reintentar: "
+                        "la app usa el túnel sola cuando la subida directa falla.") from exc
+                log.warning("Instagram: subida directa falló (%s); pruebo con el túnel", exc.message)
+                await on_status(states.SUBIENDO)
+                container_id = await self._upload_tunnel(ig_id, token, caption, path, on_status)
+                note = "La subida directa falló; se publicó usando el túnel (plan B)."
 
         resp = await self.http.post(f"{self.graph}/{ig_id}/media_publish", data={
             "creation_id": container_id, "access_token": token})
@@ -234,4 +259,7 @@ class Instagram(Platform):
                 url = resp.json().get("permalink")
         except httpx.HTTPError:
             pass
-        return PublishResult(status=states.PUBLICADO, url=url, external_id=str(media_id))
+        return PublishResult(status=states.PUBLICADO, url=url, external_id=str(media_id), note=note)
+
+    def tunnel_available(self) -> bool:
+        return shutil.which(self.settings.cloudflared_path) is not None
