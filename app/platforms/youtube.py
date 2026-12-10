@@ -7,9 +7,14 @@ Flujo (paso a paso):
    al terminar responde 200/201 con el id del video.
 3. Si la publicación está programada, se manda privacyStatus=private + publishAt: YouTube la hace
    pública sola a esa hora (programación nativa), aunque la app esté apagada.
+4. Si elegiste miniatura: se espera a que YouTube termine de procesar el video
+   (processingDetails.processingStatus = succeeded; la doc de thumbnails.set lo pide para Shorts)
+   y se manda la imagen con thumbnails.set. Si eso falla, el video igual queda publicado y
+   el motivo se ve en la nota del trabajo (por ejemplo: canal sin verificar).
 """
 from __future__ import annotations
 
+import logging
 import mimetypes
 from datetime import timedelta
 from pathlib import Path
@@ -20,11 +25,17 @@ import httpx
 from app import db as states
 from app.db import now_utc, parse_iso
 from app.platforms.base import Platform, PlatformError, PublishResult, StatusCallback, api_error_message
+from app.thumbnail import content_type
+
+log = logging.getLogger(__name__)
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/youtube/v3"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+THUMBNAIL_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
+PROCESSING_POLL_SECONDS = 10
+PROCESSING_MAX_WAIT = 15 * 60  # si YouTube tarda más, se intenta poner la miniatura igual
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -177,5 +188,54 @@ class YouTube(Platform):
             note = f"Programado en YouTube: se publica solo el {publish_at} (UTC)."
         elif meta["status"]["privacyStatus"] != "public":
             note = f"Subido como {meta['status']['privacyStatus']}."
+        thumb = job.get("thumbnail")
+        if thumb and Path(thumb).exists():
+            thumb_note = await self.set_thumbnail(video_id, Path(thumb))
+            note = f"{note} {thumb_note}".strip() if note else thumb_note
         return PublishResult(status=states.PUBLICADO, url=f"https://www.youtube.com/shorts/{video_id}",
                              external_id=video_id, note=note)
+
+    # --- miniatura ---
+    async def wait_processed(self, video_id: str) -> str:
+        """Espera a que YouTube termine de procesar el video. Devuelve el último estado visto."""
+        waited = 0
+        status = "desconocido"
+        while waited <= PROCESSING_MAX_WAIT:
+            token = await self.ensure_token()
+            resp = await self.http.get(f"{API}/videos", params={"part": "processingDetails", "id": video_id},
+                                       headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code < 400:
+                items = resp.json().get("items") or []
+                details = (items[0].get("processingDetails") or {}) if items else {}
+                status = details.get("processingStatus") or status
+                if status in ("succeeded", "failed", "terminated"):
+                    return status
+            await self.sleep(PROCESSING_POLL_SECONDS)
+            waited += PROCESSING_POLL_SECONDS
+        return status
+
+    async def set_thumbnail(self, video_id: str, image: Path) -> str:
+        """Pone la miniatura. Nunca hace fallar la publicación: devuelve una nota para mostrar."""
+        try:
+            status = await self.wait_processed(video_id)
+            if status in ("failed", "terminated"):
+                return "No se puso la miniatura: YouTube no pudo procesar el video."
+            token = await self.ensure_token()
+            resp = await self.http.post(THUMBNAIL_URL, params={"videoId": video_id}, content=image.read_bytes(),
+                                        headers={"Authorization": f"Bearer {token}",
+                                                 "Content-Type": content_type(image)})
+        except PlatformError as exc:
+            return f"No se pudo poner la miniatura: {exc.message}"
+        except httpx.HTTPError as exc:
+            return f"No se pudo poner la miniatura (problema de conexión: {exc.__class__.__name__})."
+        if resp.status_code < 400:
+            return "Miniatura puesta ✓"
+        msg = api_error_message(resp, self.label)
+        log.warning("thumbnails.set falló: %s", msg)
+        if resp.status_code == 403:
+            return ("No se pudo poner la miniatura: YouTube no dejó (HTTP 403). Casi siempre es porque el canal "
+                    "no está verificado: entrá a https://www.youtube.com/verify, verificalo con tu teléfono "
+                    "y cambiá la miniatura desde YouTube Studio. " + msg)
+        if "uploadRateLimitExceeded" in resp.text:
+            return "No se pudo poner la miniatura: subiste muchas miniaturas seguidas; probá más tarde desde YouTube Studio."
+        return f"No se pudo poner la miniatura: {msg}"
