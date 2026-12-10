@@ -28,6 +28,7 @@ class Settings:
     cloudflared_path: str = "cloudflared"
     ffprobe_path: str = "ffprobe"
     ffmpeg_path: str = "ffmpeg"
+    watch_folder: str = ""  # carpeta vigilada por defecto (WATCH_FOLDER); se puede cambiar en Ajustes
 
     @property
     def base_url(self) -> str:
@@ -59,6 +60,14 @@ class Settings:
         return [k for k in keys if not getattr(self, k.lower(), "")]
 
 
+def default_watch_folder() -> str:
+    """D:\\videitos\\clips\\editados si existe; si no, Videos\\Clips del usuario."""
+    preferred = Path(r"D:\videitos\clips\editados")
+    if preferred.is_dir():
+        return str(preferred)
+    return str(Path.home() / "Videos" / "Clips")
+
+
 def load_settings() -> Settings:
     load_dotenv(ROOT / ".env")
     env = os.environ.get
@@ -79,6 +88,7 @@ def load_settings() -> Settings:
         cloudflared_path=env("CLOUDFLARED_PATH", "").strip() or "cloudflared",
         ffprobe_path=env("FFPROBE_PATH", "").strip() or "ffprobe",
         ffmpeg_path=env("FFMPEG_PATH", "").strip() or _ffmpeg_next_to(env("FFPROBE_PATH", "").strip()),
+        watch_folder=env("WATCH_FOLDER", "").strip() or default_watch_folder(),
     )
 
 

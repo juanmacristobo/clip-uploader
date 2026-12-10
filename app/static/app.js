@@ -24,7 +24,7 @@ function metricsHtml(m) {
 const canMetrics = (j) => j.status === "publicado" && (j.platform === "tiktok" ? !!j.metrics_id : !!(j.metrics_id || j.external_id));
 const needsLink = (j) => j.platform === "tiktok" && !j.metrics_id && ["borrador_enviado", "listo_para_subir", "publicado"].includes(j.status);
 
-let state = { status: null, upload: null, edited: {}, refreshTimer: null, templates: [], thumb: newThumb() };
+let state = { status: null, upload: null, edited: {}, refreshTimer: null, inboxTimer: null, templates: [], thumb: newThumb() };
 // Miniatura de YouTube: auto (la elige YouTube) | frame (un segundo del clip) | image (imagen tuya)
 function newThumb() { return { mode: "auto", time: null, file: null, url: null }; }
 
@@ -57,13 +57,66 @@ function route() {
     if (params.get("conectada")) banner(`¡${esc(NETS[params.get("conectada")]?.label || "Cuenta")} conectada!`, "ok");
   }
   if (name === "ajustes") { loadSettings(); loadTemplates().then(renderTemplateManager); }
-  if (name === "nueva") { loadStatus().then(renderTargets); loadTemplates().then(renderTemplateBars); }
+  clearInterval(state.inboxTimer);
+  if (name === "nueva") {
+    loadStatus().then(renderTargets); loadTemplates().then(renderTemplateBars);
+    loadInbox(); state.inboxTimer = setInterval(loadInbox, 5000);
+  }
 }
 window.addEventListener("hashchange", route);
 
 async function loadStatus() {
   state.status = await api("/api/status");
   return state.status;
+}
+
+// ---------- carpeta vigilada ----------
+const fmtSize = (b) => (b / 1048576).toFixed(1) + " MB";
+async function loadInbox() {
+  let data;
+  try { data = await api("/api/inbox"); } catch { return; }
+  const box = $("#inbox");
+  const n = data.items.length;
+  document.title = n ? `(${n}) Clip Uploader` : "Clip Uploader";
+  // mientras escribís un texto no molestamos con la lista
+  if (!data.enabled || state.upload) { box.hidden = true; return; }
+  box.hidden = false;
+  if (!data.exists) {
+    box.innerHTML = `<div class="inbox-head"><h2>Carpeta vigilada</h2></div>
+      <p class="error-msg">No encuentro la carpeta <code>${esc(data.folder)}</code>. Cambiala en <a href="#ajustes">Ajustes</a>.</p>`;
+    return;
+  }
+  const head = `<div class="inbox-head"><div><h2>${n ? `Clips nuevos (${n})` : "Clips nuevos"}</h2>
+      <span class="muted">Mirando <code>${esc(data.folder)}</code></span></div>
+      <div class="actions"><button type="button" class="small" data-inbox="open">Abrir carpeta</button>
+      ${n > 1 ? `<button type="button" class="small" data-inbox="dismiss-all">Descartar todos</button>` : ""}</div></div>`;
+  box.innerHTML = head + (n ? `<ul class="inbox-list">${data.items.map((it) => `
+      <li class="inbox-item"><span class="name" title="${esc(it.path)}">🎬 <strong>${esc(it.filename)}</strong>
+        <span class="muted"> · ${fmtSize(it.size)} · ${fmtDate(new Date(it.mtime * 1000).toISOString())}</span></span>
+        <button type="button" class="small" data-inbox="use" data-id="${it.id}">Usar este</button>
+        <button type="button" class="small" data-inbox="dismiss" data-id="${it.id}">Descartar</button></li>`).join("")}</ul>`
+    : `<p class="muted">Todavía no hay clips nuevos. Cuando exportes uno a esa carpeta aparece acá solo.</p>`);
+  box.querySelectorAll("button[data-inbox]").forEach((b) => (b.onclick = () => inboxAction(b.dataset.inbox, Number(b.dataset.id), b)));
+}
+
+async function inboxAction(act, id, btn) {
+  try {
+    if (act === "open") { await api("/api/inbox/open-folder", { method: "POST" }); return; }
+    if (act === "dismiss") await api(`/api/inbox/${id}/dismiss`, { method: "POST" });
+    if (act === "dismiss-all") await api("/api/inbox/dismiss-all", { method: "POST" });
+    if (act === "use") {
+      btn.disabled = true; btn.textContent = "Copiando…";
+      banner("Copiando y revisando el clip…");
+      const body = await api(`/api/inbox/${id}/use`, { method: "POST" });
+      banner("");
+      state.upload = body; state.edited = {}; resetThumb();
+      if (!state.status) await loadStatus();
+      $("#inbox").hidden = true;
+      showCompose();
+      return;
+    }
+    loadInbox();
+  } catch (err) { banner(esc(err.message), "err"); loadInbox(); }
 }
 
 // ---------- nueva publicación ----------
@@ -90,6 +143,7 @@ function uploadFile(file) {
     if (xhr.status >= 400) return banner(esc(body.detail || "No se pudo subir el archivo."), "err");
     state.upload = body; state.edited = {}; resetThumb();
     if (!state.status) await loadStatus();
+    $("#inbox").hidden = true;
     showCompose();
   };
   xhr.onerror = () => { bar.hidden = true; banner("Se cortó la subida del archivo.", "err"); };
@@ -188,6 +242,7 @@ function resetCompose() {
   state.upload = null; state.edited = {}; resetThumb();
   $("#compose").reset(); $("#compose").hidden = true; drop.hidden = false; fileInput.value = "";
   $("#when-at").disabled = true; $("#publish").textContent = "Publicar";
+  loadInbox();
 }
 
 $("#compose").onsubmit = async (e) => {
@@ -216,7 +271,8 @@ $("#compose").onsubmit = async (e) => {
     if (targets.youtube && t.mode === "image") targets.youtube.thumbnail_image = await uploadThumbImage(t.file);
     const post = await api("/api/posts", { method: "POST", body: JSON.stringify({
       upload_id: state.upload.upload_id, filename: state.upload.filename,
-      base_text: $("#base-text").value, scheduled_at, targets }) });
+      base_text: $("#base-text").value, scheduled_at, targets,
+      inbox_id: state.upload.inbox_id || null }) });
     resetCompose();
     location.hash = "post-" + post.id;
   } catch (err) { banner(esc(err.message), "err"); }
@@ -441,17 +497,25 @@ async function loadSettings() {
   f.youtube_shorts_tag.checked = !!s.settings.youtube_shorts_tag;
   f.tiktok_metrics.checked = !!s.settings.tiktok_metrics;
   f.delete_uploads_when_done.checked = !!s.settings.delete_uploads_when_done;
+  f.watch_enabled.checked = !!s.settings.watch_enabled;
+  f.watch_folder.value = s.settings.watch_folder || "";
+  f.watch_folder.placeholder = s.settings.watch_folder_default || "";
+  paintWatchStatus();
   $("#tools").innerHTML = `
     <li>${s.tools.ffprobe ? "✓" : "✗"} ffprobe (FFmpeg) ${s.tools.ffprobe ? "" : "— no lo encuentro: instalalo (T4)"}</li>
     <li>${s.tools.cloudflared ? "✓" : "✗"} cloudflared ${s.tools.cloudflared ? "" : "— no instalado: solo hace falta para el plan B de Instagram (INSTAGRAM_UPLOAD=tunnel)"}</li>`;
 }
+$("#settings-form").addEventListener("submit", (e) => { e.preventDefault(); e.target.dispatchEvent(new Event("change")); });
 $("#settings-form").addEventListener("change", async () => {
   const f = $("#settings-form");
   await api("/api/settings", { method: "PUT", body: JSON.stringify({
     tiktok_mode: f.querySelector("input[name=tiktok_mode]:checked")?.value,
     youtube_shorts_tag: f.youtube_shorts_tag.checked,
     tiktok_metrics: f.tiktok_metrics.checked,
-    delete_uploads_when_done: f.delete_uploads_when_done.checked }) });
+    delete_uploads_when_done: f.delete_uploads_when_done.checked,
+    watch_enabled: f.watch_enabled.checked,
+    watch_folder: f.watch_folder.value }) });
+  paintWatchStatus();
   const ok = $("#settings-saved"); ok.hidden = false; setTimeout(() => (ok.hidden = true), 1500);
 });
 
@@ -535,6 +599,16 @@ $("#template-form").onsubmit = async (e) => {
   resetTemplateForm();
   await loadTemplates(); renderTemplateManager();
 };
+
+async function paintWatchStatus() {
+  const el = $("#watch-status");
+  try {
+    const d = await api("/api/inbox");
+    if (!d.enabled) { el.textContent = "Apagada."; return; }
+    el.innerHTML = d.exists ? `✓ Mirando <code>${esc(d.folder)}</code>. Si dejás el campo vacío usa la de por defecto.`
+      : `<span class="error-msg">✗ No encuentro <code>${esc(d.folder)}</code>. Pegá la ruta completa, por ejemplo <code>D:\\videitos\\clips\\editados</code>.</span>`;
+  } catch { el.textContent = ""; }
+}
 
 // ---------- modo oscuro ----------
 const themeBtn = $("#theme-toggle");

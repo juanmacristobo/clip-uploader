@@ -32,6 +32,7 @@
 
     <!-- NUEVA PUBLICACIÓN -->
     <section id="tab-nueva" class="tab">
+      <div id="inbox" class="inbox" hidden></div>
       <div id="drop" class="drop">
         <input type="file" id="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.m4v,.webm" hidden>
         <p><strong>Arrastrá el clip acá</strong> o <button type="button" id="pick" class="link">elegí un archivo</button></p>
@@ -105,6 +106,14 @@
         <h2>YouTube</h2>
         <label class="option"><input type="checkbox" name="youtube_shorts_tag">
           <span>Agregar <code>#Shorts</code> a la descripción si no está.</span></label>
+
+        <h2>Carpeta vigilada</h2>
+        <label class="option"><input type="checkbox" name="watch_enabled">
+          <span>Mirar una carpeta y mostrar en "Nueva publicación" los clips nuevos que aparezcan ahí (no publica nada solo).</span></label>
+        <label class="field"><span>Carpeta</span>
+          <input type="text" name="watch_folder" id="watch-folder" placeholder="">
+        </label>
+        <p class="muted" id="watch-status"></p>
 
         <h2>Archivos</h2>
         <label class="option"><input type="checkbox" name="delete_uploads_when_done">

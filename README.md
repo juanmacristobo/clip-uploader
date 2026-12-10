@@ -64,6 +64,15 @@ La primera vez `uv` descarga lo que necesita (tarda un minuto). Después se abre
 6. Vas al detalle: cada red muestra su estado (`Subiendo…`, `Procesando…`, `Publicado`, `Borrador enviado`, `Error`…) y el link cuando existe. Si una falla, **Reintentar** vuelve a intentar solo esa.
 7. **Historial** muestra todo, con filtros por "con error" y "programadas".
 
+### Carpeta vigilada (clips que aparecen solos)
+
+La app mira una carpeta cada 3 segundos. Cuando exportás un clip ahí (MP4, MOV, M4V o WebM), espera a que el archivo termine de escribirse (que deje de cambiar de tamaño unos segundos y que ningún programa lo tenga abierto) y lo muestra arriba de todo en **Nueva publicación**, en "Clips nuevos". **No publica nada solo**: tocás **Usar este**, escribís el texto y publicás como siempre.
+
+- Carpeta por defecto: `D:\videitos\clips\editados` si existe; si no, `Videos\Clips` de tu usuario. Se cambia en **Ajustes → Carpeta vigilada** (o con `WATCH_FOLDER=` en `.env`). Ahí también se apaga.
+- "Usar este" copia el clip a `data/uploads`; el original queda intacto en su carpeta.
+- "Descartar" lo saca de la lista. Si volvés a exportar un archivo con el mismo nombre (cambia tamaño/fecha), aparece de nuevo.
+- Los clips cuyo nombre ya figura en el Historial no se muestran como nuevos.
+
 ### Qué hace cada red por dentro
 
 - **Instagram:** crea el Reel y le manda el archivo directo a Meta (subida "resumable" a `rupload.facebook.com`). Después espera a que Instagram lo procese y lo publica.

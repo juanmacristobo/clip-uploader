@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS templates (
     created_at TEXT NOT NULL,
     updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    detected_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'nuevo',
+    post_id INTEGER,
+    UNIQUE(path, size, mtime)
+);
 CREATE TABLE IF NOT EXISTS oauth_states (
     state TEXT PRIMARY KEY,
     platform TEXT NOT NULL,
@@ -74,6 +85,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "youtube_shorts_tag": True,
     "delete_uploads_when_done": False,
     "tiktok_metrics": False,  # pedir el permiso video.list para ver métricas de TikTok
+    "watch_enabled": True,
+    "watch_folder": "",  # vacío = la de WATCH_FOLDER en .env (o la carpeta por defecto)
 }
 
 # Columnas que se agregaron después de la v1 (se crean solas en bases viejas)
@@ -85,6 +98,11 @@ MIGRATIONS = {
         "metrics_id": "TEXT",         # id del video en la red para pedir métricas (si difiere de external_id)
     },
 }
+
+# Estados de un clip de la carpeta vigilada
+INBOX_NUEVO = "nuevo"
+INBOX_USADO = "usado"
+INBOX_DESCARTADO = "descartado"
 
 # Estados de un trabajo
 PENDIENTE = "pendiente"
@@ -218,6 +236,39 @@ class Database:
         if row:
             self.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
         return row
+
+    # --- carpeta vigilada (inbox) ---
+    def inbox_known(self, path: str, size: int, mtime: float) -> bool:
+        return self.one("SELECT 1 FROM inbox WHERE path = ? AND size = ? AND mtime = ?",
+                        (path, size, mtime)) is not None
+
+    def add_inbox(self, path: str, filename: str, size: int, mtime: float) -> int | None:
+        """Anota un clip nuevo. Si ya hay una publicación con ese nombre de archivo, lo marca como usado
+        (así los clips viejos que ya subiste no aparecen como nuevos). Devuelve el id si quedó 'nuevo'."""
+        already = self.one("SELECT id FROM posts WHERE filename = ? ORDER BY id DESC LIMIT 1", (filename,))
+        status = INBOX_USADO if already else INBOX_NUEVO
+        cur = self.execute(
+            "INSERT OR IGNORE INTO inbox(path, filename, size, mtime, detected_at, status, post_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (path, filename, size, mtime, iso(now_utc()), status, already["id"] if already else None),
+        )
+        return int(cur.lastrowid) if cur.rowcount == 1 and status == INBOX_NUEVO else None
+
+    def get_inbox(self, item_id: int) -> dict | None:
+        return self.one("SELECT * FROM inbox WHERE id = ?", (item_id,))
+
+    def list_inbox(self, status: str = INBOX_NUEVO) -> list[dict]:
+        return self.all("SELECT * FROM inbox WHERE status = ? ORDER BY mtime DESC, id DESC", (status,))
+
+    def set_inbox_status(self, item_id: int, status: str, post_id: int | None = None) -> None:
+        self.execute("UPDATE inbox SET status = ?, post_id = COALESCE(?, post_id) WHERE id = ?",
+                     (status, post_id, item_id))
+
+    def forget_missing_inbox(self) -> None:
+        """Saca de la lista los clips nuevos cuyo archivo ya no está (lo borraste o lo moviste)."""
+        for row in self.list_inbox():
+            if not Path(row["path"]).exists():
+                self.execute("DELETE FROM inbox WHERE id = ?", (row["id"],))
 
     # --- posts & jobs ---
     def create_post(self, filename: str, path: str, base_text: str,

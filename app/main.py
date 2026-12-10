@@ -37,6 +37,7 @@ from app.scheduler import Scheduler
 from app.service import PLATFORMS, Publisher
 from app.thumbnail import MAX_IMAGE_BYTES, ThumbnailError, extract_frame, image_kind
 from app.validate import ProbeError, validate_file
+from app.watcher import FolderWatcher
 
 log = logging.getLogger("clip-uploader")
 STATIC = Path(__file__).parent / "static"
@@ -59,6 +60,7 @@ class NewPost(BaseModel):
     base_text: str = ""
     scheduled_at: str | None = None
     targets: dict[str, Target] = Field(default_factory=dict)
+    inbox_id: int | None = None  # si el clip vino de la carpeta vigilada
 
 
 class Reschedule(BaseModel):
@@ -79,6 +81,8 @@ class SettingsIn(BaseModel):
     tiktok_metrics: bool | None = None
     youtube_shorts_tag: bool | None = None
     delete_uploads_when_done: bool | None = None
+    watch_enabled: bool | None = None
+    watch_folder: str | None = None
 
 
 def build_platforms(settings: Settings, db: Database) -> dict[str, Platform]:
@@ -90,7 +94,8 @@ def build_platforms(settings: Settings, db: Database) -> dict[str, Platform]:
 
 
 def create_app(settings: Settings | None = None, db: Database | None = None,
-               platforms: dict[str, Platform] | None = None, start_scheduler: bool = True) -> FastAPI:
+               platforms: dict[str, Platform] | None = None, start_scheduler: bool = True,
+               start_watcher: bool | None = None) -> FastAPI:
     settings = settings or load_settings()
     settings.uploads_dir.mkdir(parents=True, exist_ok=True)
     db = db or Database(settings.db_path)
@@ -98,11 +103,26 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     publisher = Publisher(db, platforms)
     scheduler = Scheduler(publisher)
 
+    def watch_folder() -> Path:
+        """Carpeta vigilada: la de Ajustes; si está vacía, la de .env (o la de por defecto)."""
+        chosen = str(db.get_settings().get("watch_folder") or "").strip().strip('"')
+        return Path(os.path.expandvars(os.path.expanduser(chosen or settings.watch_folder)))
+
+    def watched_folder_or_none() -> Path | None:
+        return watch_folder() if db.get_settings().get("watch_enabled") else None
+
+    watcher = FolderWatcher(db, watched_folder_or_none)
+    if start_watcher is None:
+        start_watcher = start_scheduler
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if start_scheduler:
             scheduler.start()
+        if start_watcher:
+            watcher.start()
         yield
+        await watcher.stop()
         await scheduler.stop()
         for p in platforms.values():
             await p.aclose()
@@ -113,6 +133,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     app.state.platforms = platforms
     app.state.publisher = publisher
     app.state.scheduler = scheduler
+    app.state.watcher = watcher
 
     def get_platform(name: str) -> Platform:
         if name not in platforms:
@@ -145,7 +166,10 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             "ffprobe": bool(shutil.which(settings.ffprobe_path)),
             "cloudflared": bool(shutil.which(settings.cloudflared_path)),
         }
-        return {"accounts": accounts, "tools": tools, "settings": db.get_settings(),
+        current = db.get_settings()
+        current["watch_folder_effective"] = str(watch_folder())
+        current["watch_folder_default"] = settings.watch_folder
+        return {"accounts": accounts, "tools": tools, "settings": current,
                 "text_limits": TEXT_LIMITS}
 
     # --- OAuth ---
@@ -257,6 +281,72 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             return str(out)
         return None
 
+    # --- carpeta vigilada ---
+    @app.get("/api/inbox")
+    async def inbox():
+        folder = watch_folder()
+        enabled = bool(db.get_settings().get("watch_enabled"))
+        return {"enabled": enabled, "folder": str(folder), "exists": folder.is_dir(),
+                "error": watcher.last_error if enabled else None,
+                "items": db.list_inbox() if enabled else []}
+
+    def inbox_or_404(item_id: int) -> dict:
+        item = db.get_inbox(item_id)
+        if not item:
+            raise HTTPException(404, "Ese clip ya no está en la lista.")
+        return item
+
+    @app.post("/api/inbox/{item_id}/use")
+    async def inbox_use(item_id: int):
+        """Copia el clip de la carpeta vigilada a data/uploads y lo valida: igual que si lo arrastraras."""
+        item = inbox_or_404(item_id)
+        src = Path(item["path"])
+        if not src.exists():
+            db.execute("DELETE FROM inbox WHERE id = ?", (item_id,))
+            raise HTTPException(404, "El archivo ya no está en la carpeta (¿lo moviste o borraste?).")
+        ext = src.suffix.lower()
+        upload_id = f"{uuid.uuid4().hex}{ext}"
+        dest = settings.uploads_dir / upload_id
+        try:
+            await asyncio.to_thread(shutil.copyfile, src, dest)
+        except OSError as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, f"No pude copiar el clip: {exc}") from exc
+        try:
+            validation = await asyncio.to_thread(validate_file, dest, settings.ffprobe_path)
+        except ProbeError as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, str(exc)) from exc
+        return {"upload_id": upload_id, "filename": item["filename"], "validation": validation,
+                "inbox_id": item_id}
+
+    @app.post("/api/inbox/{item_id}/dismiss")
+    async def inbox_dismiss(item_id: int):
+        inbox_or_404(item_id)
+        db.set_inbox_status(item_id, st.INBOX_DESCARTADO)
+        return {"ok": True}
+
+    @app.post("/api/inbox/dismiss-all")
+    async def inbox_dismiss_all():
+        items = db.list_inbox()
+        for item in items:
+            db.set_inbox_status(item["id"], st.INBOX_DESCARTADO)
+        return {"dismissed": len(items)}
+
+    @app.post("/api/inbox/scan")
+    async def inbox_scan():
+        """Revisa la carpeta ya mismo (sin esperar al próximo ciclo)."""
+        await asyncio.to_thread(watcher.scan)
+        return await inbox()
+
+    @app.post("/api/inbox/open-folder")
+    async def inbox_open_folder():
+        folder = watch_folder()
+        if not folder.is_dir():
+            raise HTTPException(404, f"No encuentro la carpeta {folder}.")
+        _open_in_file_manager(folder)
+        return {"ok": True}
+
     # --- publicaciones ---
     def post_view(post: dict) -> dict:
         post = dict(post)
@@ -288,6 +378,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         post_id = publisher.create_post(
             path=str(path), filename=body.filename, base_text=body.base_text, validation=validation,
             targets=targets, scheduled_at=when)
+        if body.inbox_id and db.get_inbox(body.inbox_id):
+            db.set_inbox_status(body.inbox_id, st.INBOX_USADO, post_id)
         publisher.start_pending(post_id)
         return post_view(db.get_post(post_id))
 
@@ -432,9 +524,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         data = body.model_dump(exclude_none=True)
         if "tiktok_mode" in data and data["tiktok_mode"] not in TIKTOK_MODES:
             raise HTTPException(400, "Modo de TikTok inválido.")
+        if "watch_folder" in data:
+            data["watch_folder"] = data["watch_folder"].strip().strip('"')
         for k, v in data.items():
             db.set_setting(k, v)
-        return db.get_settings()
+        out = db.get_settings()
+        out["watch_folder_effective"] = str(watch_folder())
+        return out
 
     return app
 
