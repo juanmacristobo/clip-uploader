@@ -208,3 +208,16 @@ async def test_oauth_with_manual_user_id(settings, db, http):
     respx.get(f"{G}/999").mock(return_value=httpx.Response(200, json={"username": "juanma"}))
     await ig.exchange_code("CODE")
     assert db.get_account("instagram")["account_id"] == "999"
+
+
+@respx.mock
+async def test_https_bridge_redirect_used_in_dialog_and_exchange(settings, db, http):
+    bridge = "https://juanmacristobo.github.io/cb/instagram.html"
+    settings.instagram_redirect_uri = bridge
+    ig = Instagram(settings, db, http)
+    assert parse_qs(urlparse(ig.authorize_url("S")).query)["redirect_uri"] == [bridge]
+    token = respx.get(f"{G}/oauth/access_token").mock(return_value=httpx.Response(200, json={"access_token": "SYS"}))
+    respx.get(f"{G}/me/assigned_instagram_accounts").mock(return_value=httpx.Response(200, json={
+        "data": [{"id": "1784", "username": "juanma"}]}))
+    await ig.exchange_code("CODE")
+    assert parse_qs(urlparse(str(token.calls[0].request.url)).query)["redirect_uri"] == [bridge]
