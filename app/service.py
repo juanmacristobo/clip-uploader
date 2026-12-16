@@ -22,6 +22,8 @@ log = logging.getLogger(__name__)
 
 PLATFORMS = ("instagram", "youtube", "tiktok")
 LATE_GRACE = timedelta(minutes=2)  # más tarde que esto = "salió tarde"
+# Esperas de los reintentos automáticos cuando la falla es pasajera (por ejemplo, el túnel no levantó)
+AUTO_RETRY_DELAYS = (timedelta(minutes=5), timedelta(minutes=15), timedelta(minutes=30))
 
 
 class Publisher:
@@ -81,7 +83,8 @@ class Publisher:
         assert post
         platform = self.platforms[job["platform"]]
         scheduled = parse_iso(job.get("scheduled_at"))
-        if scheduled and now_utc() - scheduled > LATE_GRACE:
+        # un reintento automático que sale unos segundos después de su hora no es "salió tarde"
+        if scheduled and not job.get("auto_retries") and now_utc() - scheduled > LATE_GRACE:
             self.db.update_job(job_id, late=1)
 
         async def on_status(status: str) -> None:
@@ -91,7 +94,8 @@ class Publisher:
             result: PublishResult = await platform.publish(job, post, on_status)
         except PlatformError as exc:
             log.warning("job %s (%s) falló: %s", job_id, job["platform"], exc.message)
-            self.db.update_job(job_id, status=st.ERROR, error=exc.message, finished_at=iso(now_utc()))
+            if not self.schedule_auto_retry(job, exc):
+                self.db.update_job(job_id, status=st.ERROR, error=exc.message, finished_at=iso(now_utc()))
         except Exception as exc:  # noqa: BLE001 - cualquier error queda visible en la interfaz
             log.exception("job %s (%s) error inesperado", job_id, job["platform"])
             self.db.update_job(job_id, status=st.ERROR,
@@ -102,6 +106,20 @@ class Publisher:
                                external_id=result.external_id, metrics_id=result.metrics_id,
                                error=None, finished_at=iso(now_utc()))
         self.cleanup_upload(post["id"])
+
+    def schedule_auto_retry(self, job: dict, exc: PlatformError) -> bool:
+        """Si la falla es pasajera y quedan reintentos, deja el trabajo en 'reintentando' con su próxima hora."""
+        used = int(job.get("auto_retries") or 0)
+        if not exc.retriable or used >= len(AUTO_RETRY_DELAYS):
+            return False
+        when = now_utc() + AUTO_RETRY_DELAYS[used]
+        self.db.update_job(
+            job["id"], status=st.REINTENTANDO, scheduled_at=iso(when), auto_retries=used + 1,
+            error=exc.message, finished_at=iso(now_utc()),
+            note=f"Reintento automático {used + 1} de {len(AUTO_RETRY_DELAYS)}: "
+                 f"vuelve a probar sola en {int(AUTO_RETRY_DELAYS[used].total_seconds() // 60)} minutos.")
+        log.info("job %s: reintento automático %s programado para %s", job["id"], used + 1, iso(when))
+        return True
 
     def cleanup_upload(self, post_id: int) -> None:
         if not self.db.get_settings().get("delete_uploads_when_done"):
@@ -118,11 +136,11 @@ class Publisher:
 
     # --- reintentar / cancelar / reprogramar ---
     def retry(self, post_id: int) -> list[int]:
-        """Vuelve a ejecutar SOLO los trabajos con error."""
+        """Vuelve a ejecutar SOLO los trabajos con error (o esperando un reintento automático: sale ya)."""
         ids = []
         for job in self.db.jobs_for_post(post_id):
-            if job["status"] == st.ERROR:
-                self.db.update_job(job["id"], scheduled_at=None, late=0)
+            if job["status"] in (st.ERROR, st.REINTENTANDO):
+                self.db.update_job(job["id"], scheduled_at=None, late=0, auto_retries=0, note=None)
                 self.spawn(job["id"])
                 ids.append(job["id"])
         return ids

@@ -137,3 +137,90 @@ async def test_delete_upload_when_all_done(db, video, fake_platforms):
     pub.start_pending(new_post(pub, video))
     await pub.wait_all()
     assert not video.exists()
+
+
+class FlakyPlatform(FakePlatform):
+    """Falla con un error pasajero las primeras `fails` veces."""
+
+    def __init__(self, *args, fails: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fails = fails
+
+    async def publish(self, job, post, on_status):
+        from app.platforms.base import PlatformError
+        self.calls.append(job["id"])
+        if len(self.calls) <= self.fails:
+            raise PlatformError("Instagram (túnel): no levantó", retriable=True)
+        return await super().publish(job, post, on_status)
+
+
+def _make_due(db, job_id):
+    db.update_job(job_id, scheduled_at=iso(now_utc() - timedelta(seconds=1)))
+
+
+async def test_transient_error_retries_automatically(db, video, settings, fake_platforms):
+    from app.service import AUTO_RETRY_DELAYS
+    fake_platforms["instagram"] = FlakyPlatform("instagram", db, settings, fails=2)
+    pub = Publisher(db, fake_platforms)
+    post_id = new_post(pub, video)
+    pub.start_pending(post_id)
+    await pub.wait_all()
+    ig = next(j for j in db.jobs_for_post(post_id) if j["platform"] == "instagram")
+    assert ig["status"] == "reintentando" and ig["auto_retries"] == 1
+    assert "no levantó" in ig["error"] and "1 de 3" in ig["note"]
+    wait = (parse(ig["scheduled_at"]) - now_utc()).total_seconds()
+    assert AUTO_RETRY_DELAYS[0].total_seconds() - 5 < wait <= AUTO_RETRY_DELAYS[0].total_seconds()
+    assert pub.run_due() == []  # todavía no es la hora
+    _make_due(db, ig["id"])
+    pub.run_due()
+    await pub.wait_all()
+    ig = db.get_job(ig["id"])
+    assert ig["status"] == "reintentando" and ig["auto_retries"] == 2
+    _make_due(db, ig["id"])
+    pub.run_due()
+    await pub.wait_all()
+    ig = db.get_job(ig["id"])
+    assert ig["status"] == "publicado" and ig["error"] is None and not ig["late"]
+
+
+async def test_transient_error_gives_up_after_three_retries(db, video, settings, fake_platforms):
+    fake_platforms["instagram"] = FlakyPlatform("instagram", db, settings, fails=99)
+    pub = Publisher(db, fake_platforms)
+    post_id = new_post(pub, video)
+    pub.start_pending(post_id)
+    await pub.wait_all()
+    job_id = next(j["id"] for j in db.jobs_for_post(post_id) if j["platform"] == "instagram")
+    for _ in range(3):
+        _make_due(db, job_id)
+        pub.run_due()
+        await pub.wait_all()
+    job = db.get_job(job_id)
+    assert job["status"] == "error" and job["auto_retries"] == 3
+    assert len(fake_platforms["instagram"].calls) == 4  # el intento original + 3 reintentos
+
+
+async def test_permanent_error_is_not_retried(db, video, settings, fake_platforms):
+    fake_platforms["instagram"] = FakePlatform("instagram", db, settings, fail=True)
+    pub = Publisher(db, fake_platforms)
+    post_id = new_post(pub, video)
+    pub.start_pending(post_id)
+    await pub.wait_all()
+    job = next(j for j in db.jobs_for_post(post_id) if j["platform"] == "instagram")
+    assert job["status"] == "error" and job["auto_retries"] == 0
+
+
+async def test_manual_retry_runs_now_and_resets_counter(db, video, settings, fake_platforms):
+    fake_platforms["instagram"] = FlakyPlatform("instagram", db, settings, fails=1)
+    pub = Publisher(db, fake_platforms)
+    post_id = new_post(pub, video)
+    pub.start_pending(post_id)
+    await pub.wait_all()
+    assert pub.retry(post_id)  # "Reintentar" no espera los 5 minutos
+    await pub.wait_all()
+    job = next(j for j in db.jobs_for_post(post_id) if j["platform"] == "instagram")
+    assert job["status"] == "publicado" and job["auto_retries"] == 0
+
+
+def parse(value):
+    from app.db import parse_iso
+    return parse_iso(value)

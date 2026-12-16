@@ -96,6 +96,7 @@ MIGRATIONS = {
         "metrics": "TEXT",            # JSON: {"views", "likes", "comments", "shares", "error", "note"}
         "metrics_at": "TEXT",         # cuándo se actualizaron por última vez
         "metrics_id": "TEXT",         # id del video en la red para pedir métricas (si difiere de external_id)
+        "auto_retries": "INTEGER NOT NULL DEFAULT 0",  # reintentos automáticos ya usados (túnel caído, etc.)
     },
 }
 
@@ -109,6 +110,7 @@ PENDIENTE = "pendiente"
 PROGRAMADO = "programado"
 SUBIENDO = "subiendo"
 PROCESANDO = "procesando"
+REINTENTANDO = "reintentando"  # falló por algo pasajero: vuelve a probar solo a la hora de scheduled_at
 PUBLICADO = "publicado"
 BORRADOR_ENVIADO = "borrador_enviado"
 LISTO_PARA_SUBIR = "listo_para_subir"
@@ -116,7 +118,7 @@ ERROR = "error"
 CANCELADO = "cancelado"
 
 FINAL_STATES = {PUBLICADO, BORRADOR_ENVIADO, LISTO_PARA_SUBIR, ERROR, CANCELADO}
-RUNNABLE_STATES = {PENDIENTE, PROGRAMADO, ERROR}
+RUNNABLE_STATES = {PENDIENTE, PROGRAMADO, REINTENTANDO, ERROR}
 
 
 def now_utc() -> datetime:
@@ -333,7 +335,7 @@ class Database:
         return cur.rowcount == 1
 
     def due_jobs(self, now: datetime) -> list[dict]:
-        rows = self.all("SELECT * FROM jobs WHERE status = ?", (PROGRAMADO,))
+        rows = self.all("SELECT * FROM jobs WHERE status IN (?, ?)", (PROGRAMADO, REINTENTANDO))
         return [r for r in rows if (parse_iso(r["scheduled_at"]) or now) <= now]
 
     def interrupted_jobs(self) -> list[dict]:

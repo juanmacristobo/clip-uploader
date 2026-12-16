@@ -7,7 +7,7 @@ const NETS = {
 const STATUS_LABEL = {
   pendiente: "Pendiente", programado: "Programado", subiendo: "Subiendo…", procesando: "Procesando…",
   publicado: "Publicado", borrador_enviado: "Borrador enviado", listo_para_subir: "Listo para subir",
-  error: "Error", cancelado: "Cancelado",
+  reintentando: "Reintentando", error: "Error", cancelado: "Cancelado",
 };
 const ACTIVE = new Set(["pendiente", "subiendo", "procesando"]);
 const $ = (s, el = document) => el.querySelector(s);
@@ -374,7 +374,7 @@ async function loadHistory() {
 async function loadDetail(id) {
   let post;
   try { post = await api("/api/posts/" + id); } catch (err) { return banner(esc(err.message), "err"); }
-  const hasError = post.jobs.some((j) => j.status === "error");
+  const hasError = post.jobs.some((j) => j.status === "error" || j.status === "reintentando");
   $("#detail").innerHTML = `
     <h2>${esc(post.filename)}</h2>
     <p class="muted">Creada ${fmtDate(post.created_at)}${post.scheduled_at ? " · programada para " + fmtDate(post.scheduled_at) : ""}</p>
@@ -390,6 +390,7 @@ async function loadDetail(id) {
     const badge = $(".badge", el); badge.textContent = STATUS_LABEL[j.status] + (j.late ? " · salió tarde" : ""); badge.classList.add("s-" + j.status);
     const parts = [];
     if (j.scheduled_at && j.status === "programado") parts.push(`<div>Sale el ${fmtDate(j.scheduled_at)}</div>`);
+    if (j.scheduled_at && j.status === "reintentando") parts.push(`<div>Vuelve a probar sola el ${fmtDate(j.scheduled_at)}</div>`);
     if (j.error) parts.push(`<div class="error-msg">${esc(j.error)}</div>`);
     if (j.note) parts.push(`<div class="muted">${esc(j.note)}</div>`);
     if (j.url && j.status !== "listo_para_subir") parts.push(`<div><a href="${esc(j.url)}" target="_blank" rel="noopener">Ver publicación ↗</a></div>`);

@@ -54,10 +54,12 @@ def to_int(value: Any) -> int | None:
 
 
 class PlatformError(Exception):
-    def __init__(self, message: str, token_expired: bool = False):
+    def __init__(self, message: str, token_expired: bool = False, retriable: bool = False):
         super().__init__(message)
         self.message = message
         self.token_expired = token_expired
+        # retriable = falla pasajera (por ejemplo, el túnel no levantó): la app reintenta sola más tarde
+        self.retriable = retriable
 
 
 def api_error_message(resp: httpx.Response, platform: str) -> str:

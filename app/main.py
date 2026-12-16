@@ -387,7 +387,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     async def list_posts(filter: str = "todas"):
         posts = [post_view(p) for p in db.list_posts()]
         if filter == "error":
-            posts = [p for p in posts if any(j["status"] == st.ERROR for j in p["jobs"])]
+            posts = [p for p in posts if any(j["status"] in (st.ERROR, st.REINTENTANDO) for j in p["jobs"])]
         elif filter == "programadas":
             posts = [p for p in posts if any(j["status"] == st.PROGRAMADO for j in p["jobs"])]
         return posts

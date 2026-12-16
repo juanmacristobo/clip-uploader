@@ -111,3 +111,111 @@ def test_url_regex_handles_box_line():
     from app.tunnel import URL_RE
     line = "2026-12-10T03:33:40Z INF |  https://Some-Words-Here.trycloudflare.com                    |"
     assert URL_RE.search(line).group(0) == "https://Some-Words-Here.trycloudflare.com"
+
+
+# --- espera por DNS y túneles nuevos ---
+
+class StubTunnel:
+    """Túnel de mentira: cada uno tiene una dirección distinta."""
+    made: list["StubTunnel"] = []
+
+    def __init__(self, path, cloudflared):
+        self.n = len(StubTunnel.made) + 1
+        self.closed = False
+        StubTunnel.made.append(self)
+
+    def open(self):
+        return f"https://tunel-{self.n}.trycloudflare.com/m/tok.mp4"
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def stub_tunnels():
+    StubTunnel.made = []
+    return StubTunnel
+
+
+async def _reach_ok(url):
+    return None
+
+
+async def test_open_tunnel_retries_with_new_tunnel_until_dns_resolves(video, stub_tunnels):
+    from app.tunnel import open_tunnel
+    asked = []
+
+    async def resolver(host, client):
+        asked.append(host)
+        return host.startswith("tunel-3.")  # los dos primeros nunca aparecen
+
+    async with open_tunnel(video, attempts=3, dns_timeout=0, make_tunnel=stub_tunnels,
+                           resolver=resolver, reach=_reach_ok) as url:
+        assert url.startswith("https://tunel-3.")
+        assert [t.closed for t in stub_tunnels.made] == [True, True, False]
+    assert stub_tunnels.made[2].closed
+    assert asked == ["tunel-1.trycloudflare.com", "tunel-2.trycloudflare.com", "tunel-3.trycloudflare.com"]
+
+
+async def test_open_tunnel_gives_up_with_retriable_error(video, stub_tunnels):
+    from app.tunnel import open_tunnel
+
+    async def never(host, client):
+        return False
+
+    with pytest.raises(TunnelError) as exc:
+        async with open_tunnel(video, attempts=2, dns_timeout=0, make_tunnel=stub_tunnels,
+                               resolver=never, reach=_reach_ok):
+            pass  # pragma: no cover
+    assert exc.value.retriable and "Probé 2 túneles" in exc.value.message
+    assert all(t.closed for t in stub_tunnels.made) and len(stub_tunnels.made) == 2
+
+
+async def test_open_tunnel_closes_when_body_fails(video, stub_tunnels):
+    from app.tunnel import open_tunnel
+
+    async def yes(host, client):
+        return True
+
+    with pytest.raises(RuntimeError):
+        async with open_tunnel(video, make_tunnel=stub_tunnels, resolver=yes, reach=_reach_ok):
+            raise RuntimeError("Instagram falló")
+    assert len(stub_tunnels.made) == 1 and stub_tunnels.made[0].closed
+
+
+async def test_missing_cloudflared_is_not_retried(video):
+    from app.tunnel import open_tunnel
+    with pytest.raises(TunnelError) as exc:
+        async with open_tunnel(video, "no-existe-cloudflared-xyz"):
+            pass  # pragma: no cover
+    assert not exc.value.retriable
+
+
+async def test_wait_until_reachable_accepts_local_dns_lag(monkeypatch):
+    """Si solo falla el DNS de esta PC (y el público ya confirmó), seguimos igual."""
+    import respx as _respx
+    from app.tunnel import wait_until_reachable
+    with _respx.mock:
+        _respx.head("https://x.trycloudflare.com/m/t.mp4").mock(
+            side_effect=httpx.ConnectError("[Errno 11001] getaddrinfo failed"))
+        await wait_until_reachable("https://x.trycloudflare.com/m/t.mp4", timeout=0.1, interval=0.01)
+
+
+async def test_wait_until_reachable_fails_on_http_errors():
+    import respx as _respx
+    from app.tunnel import wait_until_reachable
+    with _respx.mock:
+        _respx.head("https://x.trycloudflare.com/m/t.mp4").mock(return_value=httpx.Response(530))
+        with pytest.raises(TunnelError, match="HTTP 530"):
+            await wait_until_reachable("https://x.trycloudflare.com/m/t.mp4", timeout=0.1, interval=0.01)
+
+
+async def test_resolves_publicly_reads_doh_answer():
+    import respx as _respx
+    from app.tunnel import resolves_publicly
+    with _respx.mock:
+        _respx.get("https://cloudflare-dns.com/dns-query").mock(return_value=httpx.Response(200, json={"Status": 3}))
+        _respx.get("https://dns.google/resolve").mock(return_value=httpx.Response(200, json={
+            "Status": 0, "Answer": [{"type": 1, "data": "104.16.230.132"}]}))
+        async with httpx.AsyncClient() as client:
+            assert await resolves_publicly("x.trycloudflare.com", client)

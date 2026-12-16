@@ -247,3 +247,53 @@ async def test_https_bridge_redirect_used_in_dialog_and_exchange(settings, db, h
         "data": [{"id": "1784", "username": "juanma"}]}))
     await ig.exchange_code("CODE")
     assert parse_qs(urlparse(str(token.calls[0].request.url)).query)["redirect_uri"] == [bridge]
+
+
+def make_long_post(db, video, seconds=73):
+    post_id = db.create_post(video.name, str(video), "x", None, {"info": {"duration": seconds}})
+    return db.get_post(post_id)
+
+
+@respx.mock
+async def test_long_clip_goes_straight_to_tunnel(ig, db, video, tunnel, monkeypatch):
+    monkeypatch.setattr(ig, "tunnel_available", lambda: True)
+    create = respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
+    upload = respx.post(f"{RUP}/C1")
+    mock_finish_and_publish()
+    res = await ig.publish({"text": "x"}, make_long_post(db, video), await collect([]))
+    assert res.status == "publicado" and "más de 40 s" in res.note
+    body = parse_qs(create.calls[0].request.content.decode())
+    assert "video_url" in body and "upload_type" not in body
+    assert not upload.called and tunnel.opened == 1
+
+
+@respx.mock
+async def test_long_clip_without_cloudflared_still_tries_direct(ig, db, video, tunnel, monkeypatch):
+    monkeypatch.setattr(ig, "tunnel_available", lambda: False)
+    respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1", "uri": f"{RUP}/C1"}))
+    up = respx.post(f"{RUP}/C1").mock(return_value=httpx.Response(200, json={"success": True}))
+    mock_finish_and_publish()
+    await ig.publish({"text": ""}, make_long_post(db, video), await collect([]))
+    assert up.called and tunnel.opened == 0
+
+
+@respx.mock
+async def test_direct_failure_reason_kept_when_tunnel_fails(ig, db, video, monkeypatch):
+    from app.tunnel import TunnelError
+
+    def broken_tunnel(path):
+        @asynccontextmanager
+        async def cm():
+            raise TunnelError("Probé 3 túneles y ninguno funcionó.")
+            yield  # pragma: no cover
+        return cm()
+
+    ig.tunnel_factory = broken_tunnel
+    monkeypatch.setattr(ig, "tunnel_available", lambda: True)
+    respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C0"}))
+    respx.post(f"{RUP}/C0").mock(return_value=httpx.Response(400, json={
+        "debug_info": {"retriable": False, "message": "Request processing failed"}}))
+    with pytest.raises(PlatformError) as exc:
+        await ig.publish({"text": ""}, make_post(db, video), await collect([]))
+    assert exc.value.retriable
+    assert "ninguno funcionó" in exc.value.message and "Request processing failed" in exc.value.message

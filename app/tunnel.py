@@ -8,6 +8,10 @@ Paso a paso (qué es cada pieza):
   `https://<algo>.trycloudflare.com` que reenvía a ese mini servidor. Es gratis y no pide cuenta.
 - **Cierre:** al salir del bloque `async with`, o a los 15 minutos como máximo, se apaga cloudflared,
   se apaga el mini servidor y el token deja de valer.
+- **Esperar al DNS:** la dirección nueva tarda en existir. Antes de usarla le preguntamos a DNS públicos
+  por HTTPS (Cloudflare y Google), no al DNS de Windows: si a Windows le preguntás muy temprano, se guarda
+  "no existe" por un rato y falla aunque el túnel ya ande. Si la dirección no aparece en un minuto, se
+  cierra ese túnel y se abre otro nuevo (hasta 3 veces).
 """
 from __future__ import annotations
 
@@ -21,7 +25,8 @@ import time
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -32,11 +37,17 @@ log = logging.getLogger(__name__)
 MAX_LIFETIME_SECONDS = 15 * 60
 URL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 CHUNK = 256 * 1024
+TUNNEL_ATTEMPTS = 3       # túneles nuevos que se prueban si la dirección no aparece
+DNS_TIMEOUT = 60          # segundos que esperamos a que la dirección exista en el DNS público
+REACH_TIMEOUT = 45        # segundos que esperamos a que el túnel responda 200
+DOH_RESOLVERS = ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve")
 
 
 class TunnelError(PlatformError):
-    def __init__(self, message: str):
-        super().__init__("Instagram (túnel): " + message)
+    """Falla del túnel. Casi siempre es pasajera (Cloudflare), así que por defecto se reintenta sola."""
+
+    def __init__(self, message: str, retriable: bool = True):
+        super().__init__("Instagram (túnel): " + message, retriable=retriable)
 
 
 class OneFileServer:
@@ -167,7 +178,8 @@ class CloudflaredProcess:
             )
         except FileNotFoundError as exc:
             raise TunnelError(
-                "No encontré cloudflared. Instalalo (tarea T4) o poné la ruta en CLOUDFLARED_PATH del .env."
+                "No encontré cloudflared. Instalalo (tarea T4) o poné la ruta en CLOUDFLARED_PATH del .env.",
+                retriable=False,
             ) from exc
         threading.Thread(target=self._read, daemon=True).start()
         deadline = time.monotonic() + timeout
@@ -246,10 +258,48 @@ class Tunnel:
         self.server.stop()
 
 
-async def wait_until_reachable(url: str, timeout: float = 90) -> None:
-    """Los túneles rápidos tardan unos segundos en responder: esperamos a que la URL dé 200."""
+async def resolves_publicly(host: str, client: httpx.AsyncClient) -> bool:
+    """¿Algún DNS público (consultado por HTTPS) ya conoce esta dirección?"""
+    for resolver in DOH_RESOLVERS:
+        try:
+            r = await client.get(resolver, params={"name": host, "type": "A"},
+                                 headers={"accept": "application/dns-json"})
+            data = r.json()
+        except (httpx.HTTPError, ValueError):
+            continue
+        if data.get("Status") == 0 and any(a.get("type") == 1 for a in data.get("Answer") or []):
+            return True
+    return False
+
+
+Resolver = Callable[[str, httpx.AsyncClient], Awaitable[bool]]
+
+
+async def wait_until_resolvable(host: str, timeout: float = DNS_TIMEOUT, interval: float = 3,
+                                resolver: Resolver = resolves_publicly) -> bool:
+    deadline = time.monotonic() + timeout
+    async with httpx.AsyncClient(timeout=10) as client:
+        while True:
+            if await resolver(host, client):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(interval)
+
+
+def _is_dns_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "getaddrinfo" in text or "name or service not known" in text or "nodename nor servname" in text
+
+
+async def wait_until_reachable(url: str, timeout: float = REACH_TIMEOUT, interval: float = 2) -> None:
+    """Los túneles rápidos tardan unos segundos en responder: esperamos a que la URL dé 200.
+
+    Si el DNS público ya confirmó la dirección y lo único que falla es el DNS de esta PC (que todavía no
+    la ve), seguimos igual: Instagram la descarga desde sus servidores, no desde tu PC."""
     deadline = time.monotonic() + timeout
     last = ""
+    only_dns_errors = True
     async with httpx.AsyncClient(timeout=10) as client:
         while time.monotonic() < deadline:
             try:
@@ -257,21 +307,49 @@ async def wait_until_reachable(url: str, timeout: float = 90) -> None:
                 if r.status_code == 200:
                     return
                 last = f"HTTP {r.status_code}"
+                only_dns_errors = False
             except httpx.HTTPError as exc:
                 last = str(exc) or exc.__class__.__name__
-            await asyncio.sleep(2)
+                only_dns_errors = only_dns_errors and _is_dns_error(exc)
+            await asyncio.sleep(interval)
+    if only_dns_errors and last:
+        log.warning("túnel: esta PC todavía no resuelve %s, pero el DNS público sí; sigo", url.split("/m/")[0])
+        return
     raise TunnelError(f"El túnel no respondió a tiempo ({last}).")
 
 
 @asynccontextmanager
-async def open_tunnel(file_path: Path, cloudflared: str = "cloudflared") -> AsyncIterator[str]:
-    tunnel = Tunnel(file_path, cloudflared)
-    url = await asyncio.to_thread(tunnel.open)
-    try:
-        await wait_until_reachable(url)
-        yield url
-    finally:
-        await asyncio.to_thread(tunnel.close)
+async def open_tunnel(file_path: Path, cloudflared: str = "cloudflared", *,
+                      attempts: int = TUNNEL_ATTEMPTS, dns_timeout: float = DNS_TIMEOUT,
+                      make_tunnel: Callable[[Path, str], Tunnel] = Tunnel,
+                      resolver: Resolver = resolves_publicly,
+                      reach: Callable[[str], Awaitable[None]] = wait_until_reachable) -> AsyncIterator[str]:
+    """Abre un túnel que funcione de verdad: si la dirección no aparece, prueba con uno nuevo."""
+    last = ""
+    for attempt in range(1, attempts + 1):
+        tunnel = make_tunnel(file_path, cloudflared)
+        try:
+            url = await asyncio.to_thread(tunnel.open)
+            host = urlsplit(url).hostname or ""
+            if not await wait_until_resolvable(host, dns_timeout, resolver=resolver):
+                raise TunnelError(f"Cloudflare no publicó la dirección {host} en {int(dns_timeout)} s")
+            await reach(url)
+        except TunnelError as exc:
+            await asyncio.to_thread(tunnel.close)
+            if not exc.retriable:
+                raise
+            last = exc.message.removeprefix("Instagram (túnel): ")
+            log.warning("túnel: intento %s de %s falló: %s", attempt, attempts, last)
+            continue
+        except BaseException:
+            await asyncio.to_thread(tunnel.close)
+            raise
+        try:
+            yield url
+        finally:
+            await asyncio.to_thread(tunnel.close)
+        return
+    raise TunnelError(f"Probé {attempts} túneles y ninguno funcionó. Último error: {last}")
 
 
 TunnelFactory = Callable[[Path], "AsyncIterator[str]"]

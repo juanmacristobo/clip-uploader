@@ -72,7 +72,7 @@ textarea, input[type=text], input[type=datetime-local], select { width: 100%; fo
 .badge { font-size: .8rem; padding: .15rem .6rem; border-radius: 999px; background: var(--neutral-bg); font-weight: 600; }
 .s-publicado, .s-borrador_enviado { background: var(--ok-bg); color: var(--ok); }
 .s-listo_para_subir, .s-programado { background: var(--info-bg); color: var(--accent); }
-.s-subiendo, .s-procesando, .s-pendiente { background: var(--warn-bg); color: var(--warn); }
+.s-subiendo, .s-procesando, .s-pendiente, .s-reintentando { background: var(--warn-bg); color: var(--warn); }
 .s-error { background: var(--err-bg); color: var(--err); }
 .s-cancelado { background: var(--neutral-bg); color: var(--muted); }
 .error-msg { color: var(--err); }

@@ -13,6 +13,8 @@ Publicar (paso a paso):
    - Por defecto con `upload_type=resumable` y después se manda el archivo directo a
      `rupload.facebook.com` (subida directa, sin túnel).
    - Plan B (`INSTAGRAM_UPLOAD=tunnel`): se abre el túnel temporal y se pasa la URL en `video_url`.
+   - Los clips de más de 40 s van directo al túnel: Instagram rechaza la subida directa de clips largos
+     ("Request processing failed"), así que no perdemos tiempo probándola.
 2. Consultar `status_code` hasta FINISHED (o ERROR).
 3. `media_publish` con `creation_id`: el Reel sale publicado. Después se pide el `permalink`.
 
@@ -51,8 +53,19 @@ log = logging.getLogger(__name__)
 
 GRAPH = "https://graph.facebook.com"
 RUPLOAD = "https://rupload.facebook.com/ig-api-upload"
+# Probado en dic. 2026: hasta ~35 s la subida directa anda; desde ~45 s Instagram la rechaza.
+DIRECT_MAX_SECONDS = 40
 DIALOG = "https://www.facebook.com"
 READ_CHUNK = 1024 * 1024
+
+def _duration(post: dict) -> float:
+    """Duración del clip en segundos, sacada de la validación que se hizo al subirlo (0 si no se sabe)."""
+    info = (post.get("validation") or {}).get("info") or {}
+    try:
+        return float(info.get("duration") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
 
 class ResumableUploadError(PlatformError):
     """La subida directa a rupload falló (se puede intentar el plan B del túnel)."""
@@ -246,8 +259,14 @@ class Instagram(Platform):
         path = Path(post["path"])
         caption = job.get("text") or ""
         note = None
+        duration = _duration(post)
         if self.settings.instagram_upload == "tunnel":
             container_id = await self._upload_tunnel(ig_id, token, caption, path, on_status)
+        elif duration > DIRECT_MAX_SECONDS and self.tunnel_available():
+            log.info("Instagram: clip de %.0f s, va directo al túnel", duration)
+            container_id = await self._upload_tunnel(ig_id, token, caption, path, on_status)
+            note = (f"Clip de más de {DIRECT_MAX_SECONDS} s: se subió por el túnel "
+                    "(Instagram rechaza la subida directa de clips largos).")
         else:
             try:
                 container_id = await self._upload_resumable(ig_id, token, caption, path, on_status)
@@ -259,8 +278,12 @@ class Instagram(Platform):
                         "la app usa el túnel sola cuando la subida directa falla.") from exc
                 log.warning("Instagram: subida directa falló (%s); pruebo con el túnel", exc.message)
                 await on_status(states.SUBIENDO)
-                container_id = await self._upload_tunnel(ig_id, token, caption, path, on_status)
-                note = "La subida directa falló; se publicó usando el túnel (plan B)."
+                try:
+                    container_id = await self._upload_tunnel(ig_id, token, caption, path, on_status)
+                except PlatformError as tunnel_exc:
+                    tunnel_exc.message += f" Antes había fallado la subida directa: {exc.message}"
+                    raise
+                note = f"La subida directa falló ({exc.message}); se publicó usando el túnel (plan B)."
 
         resp = await self.http.post(f"{self.graph}/{ig_id}/media_publish", data={
             "creation_id": container_id, "access_token": token})
