@@ -20,7 +20,8 @@ import httpx
 from app.config import Settings
 from app.db import Database, iso, now_utc, parse_iso
 
-StatusCallback = Callable[[str], Awaitable[None]]
+# on_status(estado, nota=None): la nota es un texto de progreso que se ve en pantalla mientras sube
+StatusCallback = Callable[..., Awaitable[None]]
 
 
 @dataclass

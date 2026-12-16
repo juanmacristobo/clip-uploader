@@ -90,15 +90,19 @@ class Publisher:
         if scheduled and not job.get("auto_retries") and now_utc() - scheduled > LATE_GRACE:
             self.db.update_job(job_id, late=1)
 
-        async def on_status(status: str) -> None:
-            self.db.update_job(job_id, status=status)
+        async def on_status(status: str, note: str | None = None) -> None:
+            if note is None:
+                self.db.update_job(job_id, status=status)
+            else:
+                self.db.update_job(job_id, status=status, note=note)
 
         try:
             result: PublishResult = await platform.publish(job, post, on_status)
         except PlatformError as exc:
             log.warning("job %s (%s) falló: %s", job_id, job["platform"], exc.message)
             if not self.schedule_auto_retry(job, exc):
-                self.db.update_job(job_id, status=st.ERROR, error=exc.message, finished_at=iso(now_utc()))
+                self.db.update_job(job_id, status=st.ERROR, error=exc.message, note=None,
+                                   finished_at=iso(now_utc()))
         except Exception as exc:  # noqa: BLE001 - cualquier error queda visible en la interfaz
             log.exception("job %s (%s) error inesperado", job_id, job["platform"])
             self.db.update_job(job_id, status=st.ERROR,

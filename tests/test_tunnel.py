@@ -165,9 +165,9 @@ async def test_open_tunnel_gives_up_with_retriable_error(video, stub_tunnels):
 
     with pytest.raises(TunnelError) as exc:
         async with open_tunnel(video, attempts=2, dns_timeout=0, make_tunnel=stub_tunnels,
-                               resolver=never, reach=_reach_ok):
+                               resolver=never, reach=_reach_ok, fallback=False):
             pass  # pragma: no cover
-    assert exc.value.retriable and "Probé 2 túneles" in exc.value.message
+    assert exc.value.retriable and "Ningún túnel funcionó" in exc.value.message
     assert all(t.closed for t in stub_tunnels.made) and len(stub_tunnels.made) == 2
 
 
@@ -186,7 +186,7 @@ async def test_open_tunnel_closes_when_body_fails(video, stub_tunnels):
 async def test_missing_cloudflared_is_not_retried(video):
     from app.tunnel import open_tunnel
     with pytest.raises(TunnelError) as exc:
-        async with open_tunnel(video, "no-existe-cloudflared-xyz"):
+        async with open_tunnel(video, "no-existe-cloudflared-xyz", fallback=False):
             pass  # pragma: no cover
     assert not exc.value.retriable
 
@@ -219,3 +219,81 @@ async def test_resolves_publicly_reads_doh_answer():
             "Status": 0, "Answer": [{"type": 1, "data": "104.16.230.132"}]}))
         async with httpx.AsyncClient() as client:
             assert await resolves_publicly("x.trycloudflare.com", client)
+
+
+async def test_falls_back_to_serveo_with_light_copy(video, stub_tunnels, monkeypatch):
+    import app.tunnel as tun
+    from app.tunnel import open_tunnel
+    monkeypatch.setattr(tun, "LIGHT_MIN_BYTES", 10)  # el video de prueba cuenta como "pesado"
+    light = video.with_name("clip_liviano.mp4")
+    served, msgs = [], []
+
+    def fake_light_copy(src, ffmpeg):
+        light.write_bytes(b"liviano")
+        return light
+
+    class FakeServeo(StubTunnel):
+        def __init__(self, path, ssh):
+            served.append(path)
+            super().__init__(path, ssh)
+
+        def open(self):
+            return "https://abc.serveousercontent.com/m/tok.mp4"
+
+    async def resolver(host, client):
+        return "serveo" in host
+
+    async def progress(msg):
+        msgs.append(msg)
+
+    async with open_tunnel(video, attempts=2, dns_timeout=0, make_tunnel=stub_tunnels, resolver=resolver,
+                           reach=_reach_ok, make_fallback=FakeServeo, light_copy=fake_light_copy,
+                           progress=progress) as url:
+        assert url.startswith("https://abc.serveousercontent.com/")
+        assert served == [light] and light.exists()
+    assert not light.exists()  # la copia liviana se borra al cerrar
+    assert all(t.closed for t in stub_tunnels.made) and len(stub_tunnels.made) == 3
+    assert any("Cloudflare" in m for m in msgs) and any("liviana" in m for m in msgs)
+    assert any("serveo" in m for m in msgs)
+
+
+async def test_small_clip_goes_to_serveo_without_copy(video, stub_tunnels):
+    from app.tunnel import open_tunnel
+    served = []
+
+    class FakeServeo(StubTunnel):
+        def __init__(self, path, ssh):
+            served.append(path)
+            super().__init__(path, ssh)
+
+        def open(self):
+            return "https://abc.serveousercontent.com/m/tok.mp4"
+
+    def no_copy(src, ffmpeg):  # pragma: no cover
+        raise AssertionError("no debería hacer copia")
+
+    async def resolver(host, client):
+        return "serveo" in host
+
+    async with open_tunnel(video, attempts=1, dns_timeout=0, make_tunnel=stub_tunnels, resolver=resolver,
+                           reach=_reach_ok, make_fallback=FakeServeo, light_copy=no_copy) as url:
+        assert "serveo" in url and served == [video]
+
+
+async def test_both_tunnels_fail_gives_retriable_error(video, stub_tunnels):
+    from app.tunnel import open_tunnel
+
+    async def never(host, client):
+        return False
+
+    with pytest.raises(TunnelError) as exc:
+        async with open_tunnel(video, attempts=1, dns_timeout=0, make_tunnel=stub_tunnels, resolver=never,
+                               reach=_reach_ok, make_fallback=StubTunnel):
+            pass  # pragma: no cover
+    assert exc.value.retriable and "Cloudflare:" in exc.value.message and "serveo:" in exc.value.message
+
+
+def test_serveo_url_regex():
+    from app.tunnel import SERVEO_URL_RE
+    line = "Forwarding HTTP traffic from https://c5f4d662e74276ff-181-167-27-249.serveousercontent.com"
+    assert SERVEO_URL_RE.search(line).group(0).endswith(".serveousercontent.com")

@@ -11,7 +11,10 @@ Paso a paso (qué es cada pieza):
 - **Esperar al DNS:** la dirección nueva tarda en existir. Antes de usarla le preguntamos a DNS públicos
   por HTTPS (Cloudflare y Google), no al DNS de Windows: si a Windows le preguntás muy temprano, se guarda
   "no existe" por un rato y falla aunque el túnel ya ande. Si la dirección no aparece en un minuto, se
-  cierra ese túnel y se abre otro nuevo (hasta 3 veces).
+  cierra ese túnel y se abre otro nuevo.
+- **Plan C, serveo:** si Cloudflare no levanta, se usa serveo.net: otro túnel gratis y sin cuenta que
+  se abre con `ssh` (viene con Windows). Es más lento, así que a los clips pesados se les hace antes una
+  copia más liviana (Instagram igual recomprime todo lo que subís).
 """
 from __future__ import annotations
 
@@ -37,9 +40,11 @@ log = logging.getLogger(__name__)
 MAX_LIFETIME_SECONDS = 15 * 60
 URL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 CHUNK = 256 * 1024
-TUNNEL_ATTEMPTS = 3       # túneles nuevos que se prueban si la dirección no aparece
+TUNNEL_ATTEMPTS = 2       # túneles de Cloudflare que se prueban antes de pasar a serveo
 DNS_TIMEOUT = 60          # segundos que esperamos a que la dirección exista en el DNS público
 REACH_TIMEOUT = 45        # segundos que esperamos a que el túnel responda 200
+SERVEO_URL_RE = re.compile(r"https://[a-z0-9.-]+\.(?:serveousercontent\.com|serveo\.net)", re.IGNORECASE)
+LIGHT_MIN_BYTES = 50 * 1024 * 1024  # por serveo, los clips más pesados que esto van en copia liviana
 DOH_RESOLVERS = ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve")
 
 
@@ -258,6 +263,94 @@ class Tunnel:
         self.server.stop()
 
 
+class SshTunnel:
+    """Plan C: túnel de serveo.net por SSH. Misma forma de uso que `Tunnel`."""
+
+    def __init__(self, file_path: Path, ssh: str = "ssh", host: str = "serveo.net",
+                 max_lifetime: float = MAX_LIFETIME_SECONDS):
+        self.server = OneFileServer(file_path)
+        self.ssh = ssh
+        self.host = host
+        self.max_lifetime = max_lifetime
+        self.proc: subprocess.Popen | None = None
+        self.public_url: str | None = None
+        self.closed = False
+        self._found = threading.Event()
+        self._base: str | None = None
+        self._lines: list[str] = []
+        self._timer: threading.Timer | None = None
+
+    def open(self, timeout: float = 40) -> str:
+        self.server.start()
+        flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+        try:
+            self.proc = subprocess.Popen(
+                [self.ssh, "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30",
+                 "-o", "ExitOnForwardFailure=yes", "-R", f"80:127.0.0.1:{self.server.port}", self.host],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", creationflags=flags)
+        except FileNotFoundError as exc:
+            self.server.stop()
+            raise TunnelError("No encontré ssh para el túnel de serveo.", retriable=False) from exc
+        threading.Thread(target=self._read, daemon=True).start()
+        deadline = time.monotonic() + timeout
+        while not self._found.wait(0.5):
+            if self.proc.poll() is not None or time.monotonic() >= deadline:
+                break
+        if not self._found.is_set():
+            detail = " | ".join(ln for ln in self._lines[-3:] if ln)[:300]
+            self.close()
+            raise TunnelError(f"serveo no devolvió una dirección pública. {detail}".strip())
+        assert self._base
+        self.public_url = self._base + self.server.path
+        self._timer = threading.Timer(self.max_lifetime, self.close)
+        self._timer.daemon = True
+        self._timer.start()
+        return self.public_url
+
+    def _read(self) -> None:
+        assert self.proc and self.proc.stdout
+        for line in self.proc.stdout:
+            self._lines.append(line.strip())
+            del self._lines[:-20]
+            if not self._found.is_set():
+                m = SERVEO_URL_RE.search(line)
+                if m:
+                    self._base = m.group(0)
+                    self._found.set()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self._timer:
+            self._timer.cancel()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # pragma: no cover
+                self.proc.kill()
+        self.server.stop()
+
+
+def make_light_copy(src: Path, ffmpeg: str = "ffmpeg") -> Path:
+    """Copia más liviana del clip (misma resolución, ~3,5 Mbps) para túneles lentos."""
+    dest = Path(src).with_name(Path(src).stem + "_liviano.mp4")
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    cmd = [ffmpeg, "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+           "-c:v", "libx264", "-preset", "medium", "-b:v", "3500k", "-maxrate", "4500k", "-bufsize", "7000k",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(dest)]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=20 * 60, creationflags=flags)
+    except (OSError, subprocess.SubprocessError) as exc:
+        dest.unlink(missing_ok=True)
+        raise TunnelError(f"No pude hacer la copia liviana del video ({exc.__class__.__name__}).") from exc
+    return dest
+
+
 async def resolves_publicly(host: str, client: httpx.AsyncClient) -> bool:
     """¿Algún DNS público (consultado por HTTPS) ya conoce esta dirección?"""
     for resolver in DOH_RESOLVERS:
@@ -318,38 +411,80 @@ async def wait_until_reachable(url: str, timeout: float = REACH_TIMEOUT, interva
     raise TunnelError(f"El túnel no respondió a tiempo ({last}).")
 
 
+Progress = Callable[[str], Awaitable[None]]
+
+
+async def _no_progress(_msg: str) -> None:
+    return None
+
+
+async def _open_checked(tunnel, dns_timeout: float, resolver: Resolver,
+                        reach: Callable[[str], Awaitable[None]]) -> str:
+    """Abre el túnel y espera a que su dirección exista y responda. Si falla, lo cierra."""
+    try:
+        url = await asyncio.to_thread(tunnel.open)
+        host = urlsplit(url).hostname or ""
+        if not await wait_until_resolvable(host, dns_timeout, resolver=resolver):
+            raise TunnelError(f"la dirección {host} no apareció en el DNS en {int(dns_timeout)} s")
+        await reach(url)
+        return url
+    except BaseException:
+        await asyncio.to_thread(tunnel.close)
+        raise
+
+
 @asynccontextmanager
 async def open_tunnel(file_path: Path, cloudflared: str = "cloudflared", *,
                       attempts: int = TUNNEL_ATTEMPTS, dns_timeout: float = DNS_TIMEOUT,
                       make_tunnel: Callable[[Path, str], Tunnel] = Tunnel,
                       resolver: Resolver = resolves_publicly,
-                      reach: Callable[[str], Awaitable[None]] = wait_until_reachable) -> AsyncIterator[str]:
-    """Abre un túnel que funcione de verdad: si la dirección no aparece, prueba con uno nuevo."""
-    last = ""
+                      reach: Callable[[str], Awaitable[None]] = wait_until_reachable,
+                      fallback: bool = True, ssh: str = "ssh", ffmpeg: str = "ffmpeg",
+                      make_fallback: Callable[[Path, str], SshTunnel] = SshTunnel,
+                      light_copy: Callable[[Path, str], Path] = make_light_copy,
+                      progress: Progress | None = None) -> AsyncIterator[str]:
+    """Abre un túnel que funcione de verdad: Cloudflare (probando túneles nuevos) y, si no, serveo."""
+    progress = progress or _no_progress
+    errors: list[str] = []
+    tunnel = url = None
+    extra_file: Path | None = None
     for attempt in range(1, attempts + 1):
-        tunnel = make_tunnel(file_path, cloudflared)
+        await progress(f"Abriendo el túnel de Cloudflare (intento {attempt} de {attempts})…")
+        candidate = make_tunnel(file_path, cloudflared)
         try:
-            url = await asyncio.to_thread(tunnel.open)
-            host = urlsplit(url).hostname or ""
-            if not await wait_until_resolvable(host, dns_timeout, resolver=resolver):
-                raise TunnelError(f"Cloudflare no publicó la dirección {host} en {int(dns_timeout)} s")
-            await reach(url)
+            url = await _open_checked(candidate, dns_timeout, resolver, reach)
+            tunnel = candidate
+            break
         except TunnelError as exc:
-            await asyncio.to_thread(tunnel.close)
-            if not exc.retriable:
+            if not exc.retriable and not fallback:
                 raise
-            last = exc.message.removeprefix("Instagram (túnel): ")
-            log.warning("túnel: intento %s de %s falló: %s", attempt, attempts, last)
-            continue
-        except BaseException:
-            await asyncio.to_thread(tunnel.close)
-            raise
+            errors.append("Cloudflare: " + exc.message.removeprefix("Instagram (túnel): "))
+            log.warning("túnel: intento %s de %s falló: %s", attempt, attempts, errors[-1])
+            if not exc.retriable:
+                break  # cloudflared no está instalado: no tiene sentido insistir
+    if tunnel is None and fallback:
+        serve = Path(file_path)
         try:
-            yield url
-        finally:
-            await asyncio.to_thread(tunnel.close)
-        return
-    raise TunnelError(f"Probé {attempts} túneles y ninguno funcionó. Último error: {last}")
+            if serve.stat().st_size > LIGHT_MIN_BYTES:
+                await progress("Cloudflare no anda. Preparando una copia más liviana del video para serveo…")
+                serve = extra_file = await asyncio.to_thread(light_copy, Path(file_path), ffmpeg)
+            await progress("Abriendo el túnel alternativo (serveo)…")
+            candidate = make_fallback(serve, ssh)
+            url = await _open_checked(candidate, dns_timeout, resolver, reach)
+            tunnel = candidate
+        except TunnelError as exc:
+            errors.append("serveo: " + exc.message.removeprefix("Instagram (túnel): "))
+            log.warning("túnel: serveo falló: %s", errors[-1])
+    if tunnel is None or url is None:
+        if extra_file:
+            extra_file.unlink(missing_ok=True)
+        raise TunnelError("Ningún túnel funcionó. " + " / ".join(errors))
+    try:
+        yield url
+    finally:
+        await asyncio.to_thread(tunnel.close)
+        if extra_file:
+            extra_file.unlink(missing_ok=True)
 
 
-TunnelFactory = Callable[[Path], "AsyncIterator[str]"]
+TunnelFactory = Callable[..., "AsyncIterator[str]"]

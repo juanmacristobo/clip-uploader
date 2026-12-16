@@ -88,11 +88,13 @@ class Instagram(Platform):
     refresh_margin = timedelta(days=10)
     poll_interval = 20.0
     max_wait = 5 * 60.0
+    max_wait_tunnel = 20 * 60.0  # por túnel Instagram tiene que bajar el video: puede tardar bastante más
 
     def __init__(self, *args, tunnel_factory: TunnelFactory | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.tunnel_factory = tunnel_factory or (
-            lambda path: open_tunnel(path, self.settings.cloudflared_path))
+            lambda path, progress=None: open_tunnel(path, self.settings.cloudflared_path,
+                                                    ffmpeg=self.settings.ffmpeg_path, progress=progress))
 
     @property
     def version(self) -> str:
@@ -196,8 +198,11 @@ class Instagram(Platform):
         return {"access_token": body["access_token"], "expires_at": self.expires_in(body.get("expires_in"))}
 
     # --- publicación ---
-    async def _wait_finished(self, container_id: str, token: str) -> None:
-        deadline = time.monotonic() + self.max_wait
+    async def _wait_finished(self, container_id: str, token: str, max_wait: float | None = None,
+                             on_status: StatusCallback | None = None) -> None:
+        max_wait = max_wait or self.max_wait
+        started = time.monotonic()
+        deadline = started + max_wait
         while True:
             resp = await self.http.get(f"{self.graph}/{container_id}", params={
                 "fields": "status_code,status", "access_token": token})
@@ -208,7 +213,12 @@ class Instagram(Platform):
             if code in ("ERROR", "EXPIRED"):
                 raise PlatformError(f"Instagram no pudo procesar el video: {info.get('status') or code}")
             if time.monotonic() >= deadline:
-                raise PlatformError("Instagram tardó más de 5 minutos en procesar el video.")
+                raise PlatformError(f"Instagram tardó más de {int(max_wait // 60)} minutos en procesar el video.",
+                                    retriable=True)
+            if on_status:
+                minutes = int((time.monotonic() - started) // 60)
+                await on_status(states.PROCESANDO, "Instagram está bajando y procesando el video"
+                                + (f" (lleva {minutes} min)…" if minutes else "…"))
             await self.sleep(self.poll_interval)
 
     async def _upload_resumable(self, ig_id: str, token: str, caption: str, path: Path,
@@ -237,6 +247,7 @@ class Instagram(Platform):
             raise ResumableUploadError(
                 f"Instagram: falló la subida directa del video ({detail or api_error_message(resp, self.label)}).")
         await on_status(states.PROCESANDO)
+        await on_status(states.PROCESANDO, "Instagram está procesando el video…")
         await self._wait_finished(container_id, token)
         return container_id
 
@@ -244,6 +255,8 @@ class Instagram(Platform):
                                              on_status: StatusCallback) -> str:
         for attempt in range(1, DIRECT_ATTEMPTS + 1):
             try:
+                await on_status(states.SUBIENDO,
+                                f"Subiendo el video directo a Instagram (intento {attempt} de {DIRECT_ATTEMPTS})…")
                 return await self._upload_resumable(ig_id, token, caption, path, on_status)
             except ResumableUploadError as exc:
                 if attempt == DIRECT_ATTEMPTS:
@@ -255,14 +268,18 @@ class Instagram(Platform):
 
     async def _upload_tunnel(self, ig_id: str, token: str, caption: str, path: Path,
                              on_status: StatusCallback) -> str:
-        async with self.tunnel_factory(path) as video_url:
+        async def progress(msg: str) -> None:
+            await on_status(states.SUBIENDO, msg)
+
+        async with self.tunnel_factory(path, progress=progress) as video_url:
+            await on_status(states.SUBIENDO, "Túnel listo: le paso el video a Instagram…")
             resp = await self.http.post(f"{self.graph}/{ig_id}/media", data={
                 "media_type": "REELS", "video_url": video_url, "caption": caption,
                 "share_to_feed": "true", "access_token": token,
             })
             container_id = self._check(resp)["id"]
-            await on_status(states.PROCESANDO)
-            await self._wait_finished(container_id, token)
+            await on_status(states.PROCESANDO, "Instagram está bajando y procesando el video…")
+            await self._wait_finished(container_id, token, self.max_wait_tunnel, on_status)
         return container_id  # acá el túnel ya está cerrado
 
     async def publish(self, job: dict, post: dict, on_status: StatusCallback) -> PublishResult:

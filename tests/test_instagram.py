@@ -20,7 +20,7 @@ class FakeTunnel:
         self.opened = 0
         self.closed = 0
 
-    def __call__(self, path):
+    def __call__(self, path, progress=None):
         @asynccontextmanager
         async def cm():
             self.opened += 1
@@ -44,8 +44,9 @@ def ig(settings, db, http, tunnel):
 
 
 async def collect(states):
-    async def on_status(s):
-        states.append(s)
+    async def on_status(s, note=None):
+        if note is None:  # las notas de progreso no cuentan como cambio de estado
+            states.append(s)
     return on_status
 
 
@@ -282,7 +283,7 @@ async def test_long_clip_without_cloudflared_still_tries_direct(ig, db, video, t
 async def test_direct_failure_reason_kept_when_tunnel_fails(ig, db, video, monkeypatch):
     from app.tunnel import TunnelError
 
-    def broken_tunnel(path):
+    def broken_tunnel(path, progress=None):
         @asynccontextmanager
         async def cm():
             raise TunnelError("Probé 3 túneles y ninguno funcionó.")
@@ -312,3 +313,19 @@ async def test_direct_upload_is_retried_before_tunnel(ig, db, video, tunnel, mon
     mock_finish_and_publish()
     res = await ig.publish({"text": ""}, make_post(db, video), await collect([]))
     assert res.status == "publicado" and res.note is None and tunnel.opened == 0
+
+
+@respx.mock
+async def test_tunnel_reports_progress_notes(ig, settings, db, video, tunnel):
+    settings.instagram_upload = "tunnel"
+    respx.post(f"{G}/1784/media").mock(return_value=httpx.Response(200, json={"id": "C1"}))
+    mock_finish_and_publish()
+    notes = []
+
+    async def on_status(status, note=None):
+        if note:
+            notes.append(note)
+
+    await ig.publish({"text": ""}, make_post(db, video), on_status)
+    assert any("Túnel listo" in n for n in notes)
+    assert any("bajando y procesando" in n for n in notes)
