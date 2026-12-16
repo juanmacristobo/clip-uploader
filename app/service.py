@@ -17,6 +17,7 @@ import httpx
 from app import db as st
 from app.db import Database, iso, now_utc, parse_iso
 from app.platforms.base import Platform, PlatformError, PublishResult
+from app.tiktok_match import Candidate, Pending, match, video_candidate
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ PLATFORMS = ("instagram", "youtube", "tiktok")
 LATE_GRACE = timedelta(minutes=2)  # más tarde que esto = "salió tarde"
 # Esperas de los reintentos automáticos cuando la falla es pasajera (por ejemplo, el túnel no levantó)
 AUTO_RETRY_DELAYS = (timedelta(minutes=5), timedelta(minutes=15), timedelta(minutes=30))
+AUTO_LINK_MAX_AGE = timedelta(days=30)  # borradores de TikTok más viejos que esto ya no se buscan solos
 
 
 class Publisher:
@@ -31,6 +33,7 @@ class Publisher:
         self.db = db
         self.platforms = platforms
         self.tasks: set[asyncio.Task] = set()
+        self._auto_link_lock = asyncio.Lock()
 
     # --- crear ---
     def create_post(self, *, path: str, filename: str, base_text: str, validation: dict,
@@ -181,9 +184,13 @@ class Publisher:
         job = self.db.get_job(job_id)
         if not job:
             raise ValueError("No existe ese trabajo.")
+        if self.needs_tiktok_link(job):
+            found = await self.auto_link_tiktok()
+            job = self.db.get_job(job_id) or job
+            if self.needs_tiktok_link(job):
+                raise ValueError(self.not_found_message(found.get("error")))
         if not self.metrics_ready(job):
-            if job["platform"] == "tiktok" and job["status"] in (st.BORRADOR_ENVIADO, st.PUBLICADO,
-                                                                  st.LISTO_PARA_SUBIR):
+            if job["platform"] == "tiktok" and job["status"] == st.PUBLICADO:
                 raise ValueError("Primero vinculá el video: pegá el link del TikTok publicado.")
             raise ValueError("Solo hay métricas de publicaciones ya publicadas.")
         previous = job.get("metrics") or {}
@@ -198,10 +205,25 @@ class Publisher:
             self.db.update_job(job_id, metrics=metrics, metrics_at=iso(now_utc()))
         return self.db.get_job(job_id) or {}
 
-    async def refresh_post_metrics(self, post_id: int) -> list[dict]:
+    @staticmethod
+    def not_found_message(error: str | None) -> str:
+        if error:
+            return f"No pude buscar el video en TikTok: {error}"
+        return ("Todavía no encuentro el video publicado en TikTok. Si ya lo publicaste, esperá un "
+                "minuto y probá de nuevo, o pegá el link a mano.")
+
+    async def refresh_post_metrics(self, post_id: int) -> dict:
+        """Botón «Actualizar métricas»: primero busca en TikTok los borradores que ya publicaste
+        (y los vincula solos), después pide los números de todo lo publicado."""
+        tiktok_msg = None
+        if any(self.needs_tiktok_link(j) for j in self.db.jobs_for_post(post_id)):
+            found = await self.auto_link_tiktok()
+            still = [j for j in self.db.jobs_for_post(post_id) if self.needs_tiktok_link(j)]
+            if still:
+                tiktok_msg = self.not_found_message(found.get("error"))
         jobs = [j for j in self.db.jobs_for_post(post_id) if self.metrics_ready(j)]
         await asyncio.gather(*(self.refresh_metrics(j["id"]) for j in jobs))
-        return self.db.jobs_for_post(post_id)
+        return {"jobs": self.db.jobs_for_post(post_id), "tiktok": tiktok_msg}
 
     async def link_tiktok(self, job_id: int, link: str) -> dict:
         """Asocia un borrador (o subida manual) de TikTok con el video ya publicado, para ver métricas."""
@@ -221,6 +243,54 @@ class Publisher:
             fields["note"] = "Publicado desde la app de TikTok (vinculado por link)."
         self.db.update_job(job_id, **fields)
         return await self.refresh_metrics(job_id)
+
+    # --- vinculación automática de borradores de TikTok ---
+    @staticmethod
+    def needs_tiktok_link(job: dict) -> bool:
+        """Un borrador (o subida manual) de TikTok que todavía no sabemos qué video es."""
+        return (job["platform"] == "tiktok" and not job.get("metrics_id")
+                and job["status"] in (st.BORRADOR_ENVIADO, st.LISTO_PARA_SUBIR))
+
+    async def auto_link_tiktok(self) -> dict:
+        """Busca en TikTok tus videos publicados y los vincula con sus borradores por la descripción.
+
+        Se usan todos los borradores sin vincular de los últimos 30 días a la vez, así cada video
+        queda con el borrador que más se le parece. Devuelve {"linked": [ids], "error": msg | None}.
+        """
+        async with self._auto_link_lock:
+            since = now_utc() - AUTO_LINK_MAX_AGE
+            jobs = [j for j in self.db.unlinked_tiktok_jobs()
+                    if (parse_iso(j.get("finished_at")) or now_utc()) >= since]
+            tiktok = self.platforms.get("tiktok")
+            if not jobs or not tiktok or not hasattr(tiktok, "list_videos"):
+                return {"linked": [], "error": None}
+            problem = tiktok.video_list_problem()  # type: ignore[attr-defined]
+            if problem:
+                return {"linked": [], "error": problem}
+            pending = []
+            for j in jobs:
+                post = self.db.get_post(j["post_id"]) or {}
+                duration = ((post.get("validation") or {}).get("info") or {}).get("duration")
+                pending.append(Pending(job_id=j["id"], text=j.get("text") or "",
+                                       sent_at=parse_iso(j.get("finished_at")) or now_utc(),
+                                       duration=float(duration) if duration else None))
+            try:
+                raw = await tiktok.list_videos(min(p.sent_at for p in pending))  # type: ignore[attr-defined]
+            except (PlatformError, httpx.HTTPError) as exc:
+                msg = exc.message if isinstance(exc, PlatformError) else f"No pude conectar con TikTok ({exc!r})"
+                log.warning("vinculación automática de TikTok: %s", msg)
+                return {"linked": [], "error": msg}
+            videos: list[Candidate] = [c for c in map(video_candidate, raw) if c]
+            matches = match(pending, videos, taken=self.db.linked_tiktok_ids())
+            account = self.db.get_account("tiktok") or {}
+            for job_id, video in matches.items():
+                url = video.url
+                if not url and account.get("account_name"):
+                    url = f"https://www.tiktok.com/@{account['account_name']}/video/{video.video_id}"
+                self.db.update_job(job_id, metrics_id=video.video_id, status=st.PUBLICADO, url=url,
+                                   note="Publicado desde la app de TikTok (la app lo encontró sola por la descripción).")
+                log.info("job %s vinculado solo con el video de TikTok %s", job_id, video.video_id)
+            return {"linked": list(matches), "error": None}
 
     # --- scheduler ---
     def run_due(self, now: datetime | None = None) -> list[int]:

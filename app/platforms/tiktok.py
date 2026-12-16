@@ -14,7 +14,8 @@ En apps Desktop, TikTok pide la huella en hexadecimal.
 
 Métricas: `POST /v2/video/query/` con el permiso `video.list` (se pide al conectar solo si está activado
 en Ajustes, porque antes hay que habilitarlo en el portal de TikTok). Un borrador no tiene id de video
-hasta que lo publicás desde el celular: ahí pegás el link del TikTok en el detalle ("Vincular") y listo.
+hasta que lo publicás desde el celular: la app lo busca sola en `POST /v2/video/list/` comparando la
+descripción con el texto que mandaste (ver `app/tiktok_match.py`). Si no lo encuentra, pegás el link a mano.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import hashlib
 import re
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -45,6 +47,8 @@ MB = 1024 * 1024
 MIN_CHUNK = 5 * MB
 CHUNK_SIZE = 10 * MB
 MODES = ("borrador", "manual", "directo")
+LIST_FIELDS = "id,create_time,video_description,title,duration,share_url"
+LIST_MAX_PAGES = 5  # hasta 100 videos hacia atrás
 
 
 VIDEO_ID_RE = re.compile(r"/(?:video|photo)/(\d{8,25})")
@@ -296,21 +300,29 @@ class TikTok(Platform):
         raise PlatformError("No reconozco ese link de TikTok. Copiá el link del video "
                             "(Compartir → Copiar link) y pegalo acá.")
 
-    async def fetch_metrics(self, job: dict) -> Metrics:
-        video_id = job.get("metrics_id")
-        if not video_id:
-            raise PlatformError("Falta vincular el video: pegá el link del TikTok publicado.")
-        token = await self.ensure_token()
-        account = self.db.get_account(self.name) or {}
-        granted = (account.get("extra") or {}).get("scope", "")
+    def video_list_problem(self) -> str | None:
+        """Por qué no se puede usar /v2/video/ (métricas y búsqueda de videos), o None si se puede."""
+        if not self.db.get_settings().get("tiktok_metrics"):
+            return "Activá «Métricas de TikTok» en Ajustes."
+        if not (self.db.get_account(self.name) or {}).get("access_token"):
+            return "Conectá TikTok."
+        return self.scope_problem()
+
+    def scope_problem(self) -> str | None:
+        granted = ((self.db.get_account(self.name) or {}).get("extra") or {}).get("scope", "")
         if granted and "video.list" not in granted:
-            raise PlatformError(
-                "TikTok: falta el permiso video.list. Activá «Métricas de TikTok» en Ajustes, "
-                "agregá el scope video.list en el portal de TikTok y reconectá TikTok.")
+            return ("TikTok: falta el permiso video.list. Activá «Métricas de TikTok» en Ajustes, "
+                    "agregá el scope video.list en el portal de TikTok y reconectá TikTok.")
+        return None
+
+    async def _video_api(self, path: str, fields: str, payload: dict) -> dict:
+        """POST a /v2/video/... con el manejo de errores de TikTok. Devuelve `data`."""
+        token = await self.ensure_token()
+        problem = self.scope_problem()
+        if problem:
+            raise PlatformError(problem)
         resp = await self.http.post(
-            f"{API}/video/query/",
-            params={"fields": "id,view_count,like_count,comment_count,share_count"},
-            json={"filters": {"video_ids": [video_id]}},
+            f"{API}{path}", params={"fields": fields}, json=payload,
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8"})
         try:
             body = resp.json()
@@ -327,9 +339,36 @@ class TikTok(Platform):
                 msg += (" — falta el permiso video.list: activá «Métricas de TikTok» en Ajustes, "
                         "agregalo en el portal de TikTok y reconectá.")
             raise PlatformError(msg)
-        videos = (body.get("data") or {}).get("videos") or []
+        return body.get("data") or {}
+
+    async def fetch_metrics(self, job: dict) -> Metrics:
+        video_id = job.get("metrics_id")
+        if not video_id:
+            raise PlatformError("Falta vincular el video: pegá el link del TikTok publicado.")
+        data = await self._video_api("/video/query/", "id,view_count,like_count,comment_count,share_count",
+                                     {"filters": {"video_ids": [video_id]}})
+        videos = data.get("videos") or []
         if not videos:
             raise PlatformError("TikTok no devolvió ese video: revisá que sea de la cuenta conectada.")
         v = videos[0]
         return Metrics(views=to_int(v.get("view_count")), likes=to_int(v.get("like_count")),
                        comments=to_int(v.get("comment_count")), shares=to_int(v.get("share_count")))
+
+    async def list_videos(self, since: datetime, max_pages: int = LIST_MAX_PAGES) -> list[dict]:
+        """Tus videos públicos desde `since` (TikTok los da del más nuevo al más viejo, de a 20)."""
+        videos: list[dict] = []
+        cursor = None
+        for _ in range(max_pages):
+            payload: dict = {"max_count": 20}
+            if cursor:
+                payload["cursor"] = cursor
+            data = await self._video_api("/video/list/", LIST_FIELDS, payload)
+            page = data.get("videos") or []
+            videos.extend(page)
+            oldest = min((to_int(v.get("create_time")) or 0 for v in page), default=0)
+            if not page or not data.get("has_more") or oldest < since.timestamp():
+                break
+            cursor = data.get("cursor")
+            if not cursor:
+                break
+        return videos

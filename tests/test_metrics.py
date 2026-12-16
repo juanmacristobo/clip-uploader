@@ -171,7 +171,7 @@ async def test_refresh_rejects_unpublished_and_unlinked(db, video):
     pub = Publisher(db, {"youtube": StubPlatform(None), "tiktok": StubPlatform(None)})
     with pytest.raises(ValueError, match="publicadas"):
         await pub.refresh_metrics(yt_job)
-    with pytest.raises(ValueError, match="vinculá"):
+    with pytest.raises(ValueError, match="no encuentro"):
         await pub.refresh_metrics(tt_job)
     assert await pub.refresh_post_metrics(post["id"])  # no falla: simplemente no hay nada para refrescar
 

@@ -464,7 +464,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     async def post_metrics(post_id: int):
         if not db.get_post(post_id):
             raise HTTPException(404, "No existe esa publicación.")
-        return {"jobs": await publisher.refresh_post_metrics(post_id)}
+        return await publisher.refresh_post_metrics(post_id)
 
     @app.post("/api/jobs/{job_id}/link")
     async def link_job(job_id: int, body: LinkIn):

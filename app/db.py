@@ -338,6 +338,17 @@ class Database:
         rows = self.all("SELECT * FROM jobs WHERE status IN (?, ?)", (PROGRAMADO, REINTENTANDO))
         return [r for r in rows if (parse_iso(r["scheduled_at"]) or now) <= now]
 
+    def unlinked_tiktok_jobs(self) -> list[dict]:
+        rows = self.all("SELECT * FROM jobs WHERE platform = 'tiktok' AND status IN (?, ?) "
+                        "AND (metrics_id IS NULL OR metrics_id = '') ORDER BY finished_at",
+                        (BORRADOR_ENVIADO, LISTO_PARA_SUBIR))
+        return [self._job_row(r) for r in rows]
+
+    def linked_tiktok_ids(self) -> set[str]:
+        rows = self.all("SELECT metrics_id FROM jobs WHERE platform = 'tiktok' AND metrics_id IS NOT NULL "
+                        "AND metrics_id != ''")
+        return {r["metrics_id"] for r in rows}
+
     def interrupted_jobs(self) -> list[dict]:
         return self.all("SELECT * FROM jobs WHERE status IN (?, ?)", (SUBIENDO, PROCESANDO))
 

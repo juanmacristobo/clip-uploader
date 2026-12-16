@@ -22,6 +22,7 @@ function metricsHtml(m) {
     .map(([k, icon, label]) => `<span class="metric" title="${label}">${icon} ${fmtNum(m[k])}</span>`).join("");
 }
 const canMetrics = (j) => j.status === "publicado" && (j.platform === "tiktok" ? !!j.metrics_id : !!(j.metrics_id || j.external_id));
+const canSearch = (j) => j.platform === "tiktok" && !j.metrics_id && ["borrador_enviado", "listo_para_subir"].includes(j.status);
 const needsLink = (j) => j.platform === "tiktok" && !j.metrics_id && ["borrador_enviado", "listo_para_subir", "publicado"].includes(j.status);
 
 let state = { status: null, upload: null, edited: {}, refreshTimer: null, inboxTimer: null, templates: [], thumb: newThumb() };
@@ -380,9 +381,9 @@ async function loadDetail(id) {
     <p class="muted">Creada ${fmtDate(post.created_at)}${post.scheduled_at ? " · programada para " + fmtDate(post.scheduled_at) : ""}</p>
     <p style="white-space:pre-wrap">${esc(post.base_text)}</p>
     <div id="jobs"></div>
-    ${hasError || post.jobs.some(canMetrics) ? `<div class="actions">
+    ${hasError || post.jobs.some((j) => canMetrics(j) || canSearch(j)) ? `<div class="actions">
       ${hasError ? `<button class="primary" id="retry">Reintentar las que fallaron</button>` : ""}
-      ${post.jobs.some(canMetrics) ? `<button class="secondary" id="refresh-metrics">Actualizar métricas</button>` : ""}</div>` : ""}`;
+      ${post.jobs.some((j) => canMetrics(j) || canSearch(j)) ? `<button class="secondary" id="refresh-metrics">Actualizar métricas</button>` : ""}</div>` : ""}`;
   const box = $("#jobs");
   for (const j of post.jobs) {
     const el = $("#tpl-job").content.cloneNode(true);
@@ -402,8 +403,11 @@ async function loadDetail(id) {
       if (m.note) parts.push(`<div class="muted">${esc(m.note)}</div>`);
       if (m.error) parts.push(`<div class="error-msg">${esc(m.error)}</div>`);
     }
+    if (canSearch(j)) {
+      parts.push(`<div class="muted">Cuando lo publiques desde la app de TikTok, tocá «Actualizar métricas»: la app lo busca sola por la descripción y lo vincula.</div>`);
+    }
     if (needsLink(j)) {
-      parts.push(`<div class="actions"><input type="url" data-link="${j.id}" placeholder="Pegá el link del TikTok publicado" style="flex:1;min-width:14rem">
+      parts.push(`<div class="actions"><input type="url" data-link="${j.id}" placeholder="…o pegá el link del TikTok publicado" style="flex:1;min-width:14rem">
         <button class="small" data-act="link" data-id="${j.id}">Vincular para ver métricas</button></div>`);
     }
     const btns = [];
@@ -424,7 +428,10 @@ async function loadDetail(id) {
   box.querySelectorAll("button[data-act]").forEach((b) => (b.onclick = () => jobAction(b.dataset.act, Number(b.dataset.id), post)));
   if ($("#refresh-metrics")) $("#refresh-metrics").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "Actualizando…";
-    try { await api(`/api/posts/${id}/metrics`, { method: "POST" }); } catch (err) { banner(esc(err.message), "err"); }
+    try {
+      const r = await api(`/api/posts/${id}/metrics`, { method: "POST" });
+      if (r.tiktok) banner(esc(r.tiktok));
+    } catch (err) { banner(esc(err.message), "err"); }
     loadDetail(id);
   };
   if ($("#retry")) $("#retry").onclick = async () => { await api(`/api/posts/${id}/retry`, { method: "POST" }); loadDetail(id); };
