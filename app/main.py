@@ -41,6 +41,16 @@ from app.watcher import FolderWatcher
 
 log = logging.getLogger("clip-uploader")
 STATIC = Path(__file__).parent / "static"
+NO_CACHE = {"Cache-Control": "no-cache"}  # el navegador revisa si cambió (ETag) antes de usar su copia
+
+
+class FreshStaticFiles(StaticFiles):
+    """Archivos de la interfaz sin caché vieja: después de actualizar la app se ve la versión nueva."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers.update(NO_CACHE)
+        return resp
 ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".webm"}
 TEXT_LIMITS = {"instagram": 2200, "youtube": 5000, "tiktok": 2200}
 
@@ -143,9 +153,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     # --- interfaz ---
     @app.get("/", include_in_schema=False)
     async def index():
-        return FileResponse(STATIC / "index.html")
+        return FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/static", FreshStaticFiles(directory=STATIC), name="static")
 
     # --- estado general ---
     @app.get("/api/status")

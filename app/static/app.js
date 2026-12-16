@@ -359,7 +359,7 @@ async function loadHistory() {
     <div class="post" data-id="${p.id}">
       <div class="post-head"><strong>${esc(p.filename)}</strong><span class="muted">${fmtDate(p.created_at)}${p.scheduled_at ? " · programada para " + fmtDate(p.scheduled_at) : ""}</span></div>
       <div class="post-text">${esc(p.base_text) || "<em>(sin texto)</em>"}</div>
-      <div class="chips">${p.jobs.map((j) => `<span class="chip s-${j.status}">${NETS[j.platform].short}: ${STATUS_LABEL[j.status]}${j.late ? " (tarde)" : ""}${j.metrics && j.metrics.views != null ? ` · 👁 ${fmtNum(j.metrics.views)}` : ""}</span>
+      <div class="chips">${p.jobs.map((j) => `<span class="chip s-${j.status}">${NETS[j.platform].short}: ${(STATUS_LABEL[j.status] || j.status)}${j.late ? " (tarde)" : ""}${j.metrics && j.metrics.views != null ? ` · 👁 ${fmtNum(j.metrics.views)}` : ""}</span>
         ${j.url && j.status !== "listo_para_subir" ? `<a class="chip" href="${esc(j.url)}" target="_blank" rel="noopener">ver ↗</a>` : ""}`).join("")}</div>
     </div>`).join("") : `<p class="muted">No hay publicaciones${filter !== "todas" ? " con ese filtro" : " todavía"}.</p>`;
   document.querySelectorAll(".post").forEach((el) => (el.onclick = (e) => {
@@ -387,7 +387,7 @@ async function loadDetail(id) {
   for (const j of post.jobs) {
     const el = $("#tpl-job").content.cloneNode(true);
     $(".net", el).textContent = NETS[j.platform].label;
-    const badge = $(".badge", el); badge.textContent = STATUS_LABEL[j.status] + (j.late ? " · salió tarde" : ""); badge.classList.add("s-" + j.status);
+    const badge = $(".badge", el); badge.textContent = (STATUS_LABEL[j.status] || j.status) + (j.late ? " · salió tarde" : ""); badge.classList.add("s-" + j.status);
     const parts = [];
     if (j.scheduled_at && j.status === "programado") parts.push(`<div>Sale el ${fmtDate(j.scheduled_at)}</div>`);
     if (j.scheduled_at && j.status === "reintentando") parts.push(`<div>Vuelve a probar sola el ${fmtDate(j.scheduled_at)}</div>`);

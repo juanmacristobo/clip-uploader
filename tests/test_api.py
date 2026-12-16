@@ -190,3 +190,9 @@ def test_metrics_endpoints(client):
     r = client.post(f"/api/jobs/{by['tiktok']['id']}/metrics")
     assert r.status_code == 400 and "vincul" in r.json()["detail"]
     assert client.put("/api/settings", json={"tiktok_metrics": True}).json()["tiktok_metrics"] is True
+
+
+def test_interface_files_are_not_cached_stale(client):
+    for path in ("/", "/static/app.js", "/static/styles.css"):
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
