@@ -55,6 +55,8 @@ GRAPH = "https://graph.facebook.com"
 RUPLOAD = "https://rupload.facebook.com/ig-api-upload"
 # Probado en dic. 2026: hasta ~35 s la subida directa anda; desde ~45 s Instagram la rechaza.
 DIRECT_MAX_SECONDS = 40
+# La subida directa a veces falla y al rato anda con el mismo archivo: se prueba unas veces antes del túnel.
+DIRECT_ATTEMPTS = 3
 DIALOG = "https://www.facebook.com"
 READ_CHUNK = 1024 * 1024
 
@@ -238,6 +240,19 @@ class Instagram(Platform):
         await self._wait_finished(container_id, token)
         return container_id
 
+    async def _upload_resumable_with_retries(self, ig_id: str, token: str, caption: str, path: Path,
+                                             on_status: StatusCallback) -> str:
+        for attempt in range(1, DIRECT_ATTEMPTS + 1):
+            try:
+                return await self._upload_resumable(ig_id, token, caption, path, on_status)
+            except ResumableUploadError as exc:
+                if attempt == DIRECT_ATTEMPTS:
+                    raise
+                log.warning("Instagram: subida directa, intento %s de %s falló (%s); pruebo de nuevo",
+                            attempt, DIRECT_ATTEMPTS, exc.message)
+                await self.sleep(5)
+        raise AssertionError("inalcanzable")  # pragma: no cover
+
     async def _upload_tunnel(self, ig_id: str, token: str, caption: str, path: Path,
                              on_status: StatusCallback) -> str:
         async with self.tunnel_factory(path) as video_url:
@@ -269,7 +284,7 @@ class Instagram(Platform):
                     "(Instagram rechaza la subida directa de clips largos).")
         else:
             try:
-                container_id = await self._upload_resumable(ig_id, token, caption, path, on_status)
+                container_id = await self._upload_resumable_with_retries(ig_id, token, caption, path, on_status)
             except ResumableUploadError as exc:
                 if not self.tunnel_available():
                     raise PlatformError(

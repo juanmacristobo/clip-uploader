@@ -93,13 +93,14 @@ async def test_resumable_failure_without_cloudflared_explains_plan_b(ig, db, vid
 async def test_resumable_failure_falls_back_to_tunnel(ig, db, video, tunnel, monkeypatch):
     monkeypatch.setattr(ig, "tunnel_available", lambda: True)
     create = respx.post(f"{G}/1784/media").mock(side_effect=[
-        httpx.Response(200, json={"id": "C0"}), httpx.Response(200, json={"id": "C1"})])
-    respx.post(f"{RUP}/C0").mock(return_value=httpx.Response(400, json={
+        httpx.Response(200, json={"id": "C0"})] * 3 + [httpx.Response(200, json={"id": "C1"})])
+    direct = respx.post(f"{RUP}/C0").mock(return_value=httpx.Response(400, json={
         "debug_info": {"retriable": False, "message": "Request processing failed"}}))
     mock_finish_and_publish()
     res = await ig.publish({"text": "x"}, make_post(db, video), await collect([]))
     assert res.status == "publicado" and "túnel" in res.note
-    assert "video_url" in parse_qs(create.calls[1].request.content.decode())
+    assert direct.call_count == 3  # la directa se prueba 3 veces antes del túnel
+    assert "video_url" in parse_qs(create.calls[3].request.content.decode())
     assert tunnel.opened == 1 and tunnel.closed == 1
 
 
@@ -297,3 +298,17 @@ async def test_direct_failure_reason_kept_when_tunnel_fails(ig, db, video, monke
         await ig.publish({"text": ""}, make_post(db, video), await collect([]))
     assert exc.value.retriable
     assert "ninguno funcionó" in exc.value.message and "Request processing failed" in exc.value.message
+
+
+@respx.mock
+async def test_direct_upload_is_retried_before_tunnel(ig, db, video, tunnel, monkeypatch):
+    monkeypatch.setattr(ig, "tunnel_available", lambda: True)
+    respx.post(f"{G}/1784/media").mock(side_effect=[
+        httpx.Response(200, json={"id": "C0", "uri": f"{RUP}/C0"}),
+        httpx.Response(200, json={"id": "C1", "uri": f"{RUP}/C1"})])
+    respx.post(f"{RUP}/C0").mock(return_value=httpx.Response(400, json={
+        "debug_info": {"retriable": False, "message": "Request processing failed"}}))
+    respx.post(f"{RUP}/C1").mock(return_value=httpx.Response(200, json={"success": True}))
+    mock_finish_and_publish()
+    res = await ig.publish({"text": ""}, make_post(db, video), await collect([]))
+    assert res.status == "publicado" and res.note is None and tunnel.opened == 0
