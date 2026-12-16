@@ -421,6 +421,9 @@ async function loadDetail(id) {
         `<button class="small" data-act="folder" data-id="${j.id}">Abrir carpeta del video</button>`,
         `<button class="small" data-act="confirm" data-id="${j.id}">Ya lo subí</button>`);
     }
+    if (j.platform === "tiktok" && j.status === "borrador_enviado" && !j.metrics_id) {
+      btns.push(`<button class="small" data-act="resend" data-id="${j.id}" title="Sube el video otra vez a la bandeja de TikTok">¿No te llegó? Reenviar a TikTok</button>`);
+    }
     if (btns.length) parts.push(`<div class="actions">${btns.join("")}</div>`);
     $(".job-body", el).innerHTML = parts.join("");
     box.appendChild(el);
@@ -465,6 +468,11 @@ async function jobAction(act, id, post) {
       banner("Video vinculado ✓", "ok");
     }
     if (act === "folder") { await api(`/api/jobs/${id}/open-folder`, { method: "POST" }); return; }
+    if (act === "resend") {
+      if (!confirm("¿Reenviar el borrador a TikTok? Si después te llegan los dos, borrá uno desde el celular.")) return;
+      await api(`/api/jobs/${id}/resend`, { method: "POST" });
+      banner("Reenviando a TikTok…", "ok");
+    }
     if (act === "confirm") await api(`/api/jobs/${id}/confirm`, { method: "POST" });
     loadDetail(post.id);
   } catch (err) { banner(esc(err.message), "err"); }

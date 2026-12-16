@@ -67,8 +67,8 @@ class Publisher:
         return ids
 
     # --- ejecutar ---
-    def spawn(self, job_id: int) -> asyncio.Task:
-        task = asyncio.create_task(self.run_job(job_id))
+    def spawn(self, job_id: int, claimed: bool = False) -> asyncio.Task:
+        task = asyncio.create_task(self.run_job(job_id, claimed=claimed))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         return task
@@ -77,8 +77,8 @@ class Publisher:
         while self.tasks:
             await asyncio.gather(*list(self.tasks), return_exceptions=True)
 
-    async def run_job(self, job_id: int) -> None:
-        if not self.db.claim_job(job_id):
+    async def run_job(self, job_id: int, claimed: bool = False) -> None:
+        if not claimed and not self.db.claim_job(job_id):
             return  # ya lo tomó otro, o fue cancelado
         job = self.db.get_job(job_id)
         assert job
@@ -147,6 +147,23 @@ class Publisher:
                 self.spawn(job["id"])
                 ids.append(job["id"])
         return ids
+
+    def resend_tiktok_draft(self, job_id: int) -> None:
+        """Botón «Reenviar a TikTok»: vuelve a mandar a la bandeja un borrador que TikTok dio por
+        entregado pero que nunca apareció en el celular. Sube el video de nuevo (otro borrador)."""
+        job = self.db.get_job(job_id)
+        if not job or job["platform"] != "tiktok" or job["status"] != st.BORRADOR_ENVIADO:
+            raise ValueError("Solo se puede reenviar un borrador de TikTok ya enviado.")
+        if job.get("metrics_id"):
+            raise ValueError("Ese borrador ya está publicado en TikTok: no hace falta reenviarlo.")
+        post = self.db.get_post(job["post_id"]) or {}
+        if not post.get("path") or not Path(post["path"]).exists():
+            raise ValueError("Ya no tengo el video guardado (se borró después de subirlo), así que no "
+                             "puedo reenviarlo. Creá la publicación de nuevo solo para TikTok.")
+        if not self.db.claim_job(job_id, allowed={st.BORRADOR_ENVIADO}):
+            raise ValueError("Ese borrador ya se está reenviando.")
+        self.db.update_job(job_id, scheduled_at=None, late=0, auto_retries=0, note=None, url=None)
+        self.spawn(job_id, claimed=True)
 
     def cancel(self, job_id: int) -> None:
         job = self.db.get_job(job_id)

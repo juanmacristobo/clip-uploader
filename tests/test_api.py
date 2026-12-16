@@ -196,3 +196,16 @@ def test_interface_files_are_not_cached_stale(client):
     for path in ("/", "/static/app.js", "/static/styles.css"):
         r = client.get(path)
         assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+
+
+def test_resend_tiktok_draft_endpoint(client, db):
+    up = upload(client)
+    r = client.post("/api/posts", json={"upload_id": up["upload_id"], "filename": up["filename"], "base_text": "hola",
+                                        "targets": {"tiktok": {"text": "hola"}}})
+    post = wait_final(client, r.json()["id"])
+    job_id = post["jobs"][0]["id"]
+    assert client.post(f"/api/jobs/{job_id}/resend").status_code == 400  # está publicado, no es borrador
+    db.update_job(job_id, status="borrador_enviado", metrics_id=None)
+    assert client.post(f"/api/jobs/{job_id}/resend").status_code == 200
+    post = wait_final(client, post["id"])
+    assert post["jobs"][0]["attempts"] == 2

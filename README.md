@@ -79,7 +79,7 @@ La app mira una carpeta cada 3 segundos. Cuando exportás un clip ahí (MP4, MOV
   - *Plan B* (si la subida directa fallara): poné `INSTAGRAM_UPLOAD=tunnel` en el `.env`. La app abre un **túnel temporal** (`cloudflared`) que expone solo ese video, en una ruta con un token aleatorio, Meta lo descarga de ahí, y el túnel se cierra apenas Instagram terminó (o a los 15 min como máximo).
 - **YouTube:** sube el video en partes. Si programaste, lo sube ya como privado con fecha de publicación (`publishAt`) y YouTube lo hace público solo a esa hora, aunque tu PC esté apagada. Si elegiste miniatura, espera a que YouTube termine de procesar el video y la pone con `thumbnails.set` (mientras tanto el trabajo dice `Procesando…`). Si YouTube no la acepta, el video queda publicado igual y el motivo aparece en el detalle.
 - **TikTok:** según el modo en **Ajustes**:
-  - *Borrador* (por defecto): el video llega a tu bandeja de TikTok y lo terminás de publicar desde el celular.
+  - *Borrador* (por defecto): el video llega a tu bandeja de TikTok y lo terminás de publicar desde el celular. Si TikTok dice que lo entregó pero no aparece en el celular, en el detalle tocá **¿No te llegó? Reenviar a TikTok**: sube el video otra vez a la bandeja (si al final llegan los dos, borrá uno desde el celular).
   - *Manual*: la app no llama a TikTok. Deja el video y el texto en `data/para-tiktok/publicacion-N/`; desde el detalle tocás "Copiar texto y abrir TikTok", lo subís a mano y después "Ya lo subí".
   - *Directo* (avanzado): publica solo, pero sin auditoría de TikTok sale privado (solo vos lo ves). Si lo activás, reconectá TikTok.
 

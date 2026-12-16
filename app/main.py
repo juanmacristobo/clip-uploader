@@ -442,6 +442,15 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(400, str(exc)) from exc
         return db.get_job(job_id)
 
+    @app.post("/api/jobs/{job_id}/resend")
+    async def resend(job_id: int):
+        job_or_404(job_id)
+        try:
+            publisher.resend_tiktok_draft(job_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return db.get_job(job_id)
+
     @app.post("/api/jobs/{job_id}/confirm")
     async def confirm(job_id: int):
         job_or_404(job_id)
