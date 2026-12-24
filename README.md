@@ -38,19 +38,7 @@ App local que corre en tu PC: al instante o programado, sin servicios pagos.
 
 Las claves las sacás vos, gratis, de Meta, Google y TikTok. Es la parte más larga y se hace una sola vez: **[tutorial paso a paso](docs/TUTORIAL.md)**. No hace falta usar las tres redes: podés empezar por una.
 
-> [!CAUTION]
-> Las claves se guardan en el archivo `.env`: **vive solo en tu PC, nunca lo compartas ni lo pegues en un chat.**
-
-<details>
-<summary><b>⚙️ Otras opciones</b></summary>
-
-Si preferís editar a mano, copiá `.env.example` como `.env`, completalo y reiniciá la app. Ahí también están comentadas las opciones extra (puerto, `INSTAGRAM_UPLOAD=tunnel`, `WATCH_FOLDER`, rutas de herramientas).
-
-Al guardar claves desde la app solo cambian esas líneas del `.env`, y la primera vez queda una copia del anterior en `.env.bak`.
-
-Redirect URIs (exactas, sin barra al final): `http://localhost:8000/auth/{instagram,youtube,tiktok}/callback`. Meta no acepta `http://localhost`, así que Instagram usa además una página puente, que se publica en el paso 2 del [tutorial](docs/TUTORIAL.md).
-
-</details>
+¿Algo no anda? Mirá **[Problemas comunes](docs/TUTORIAL.md#problemas-comunes)**.
 
 ## 🔌 Cómo publica cada red
 
@@ -70,28 +58,3 @@ Instagram y TikTok programados salen a la hora **si la app está abierta**; si n
 - **TikTok:** agregá el scope `video.list` a la app, activá *Métricas de TikTok* en Ajustes y reconectá. Al tocar **Actualizar métricas**, la app encuentra sola el video publicado desde el borrador (por descripción y duración); si no, pegás el link a mano.
 
 </details>
-
-<details>
-<summary><b>✅ Primera prueba (Fase 0)</b></summary>
-
-Con un clip vertical de 10–30 s:
-
-- [ ] En **Ajustes → Herramientas** aparece ✓ ffprobe.
-- [ ] Conectar Instagram, YouTube y TikTok (si Google dice "no verificó esta app": Avanzado → Ir a …).
-- [ ] Publicar al instante en las 3 y ver: Reel publicado con link, Short público, borrador en el celular.
-- [ ] Programar otro para dentro de 10 min y ver que sale.
-- [ ] Desconectar una cuenta, publicar (da Error), reconectar y **Reintentar**: sale solo en esa red.
-
-Si algo falla, mirá [Problemas comunes](docs/TUTORIAL.md#problemas-comunes). Si pedís ayuda, pasá el mensaje de error de la pantalla. **Nunca el `.env`.**
-
-</details>
-
-## 🛠️ Desarrollo
-
-```powershell
-uv run pytest    # las APIs están simuladas, no tocan tus cuentas
-```
-
-`app/` tiene la API FastAPI (`main.py`), la lógica de publicación (`service.py`, `scheduler.py`), una carpeta por red en `platforms/` y la interfaz en `static/`. El diseño completo está en [SPEC.md](SPEC.md).
-
-🔒 Tus datos quedan en tu PC y fuera del repo: `.env` (y su copia `.env.bak`), `data/app.db` (tokens e historial), `data/uploads/` y `data/para-tiktok/`.
