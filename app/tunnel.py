@@ -183,7 +183,7 @@ class CloudflaredProcess:
             )
         except FileNotFoundError as exc:
             raise TunnelError(
-                "No encontré cloudflared. Instalalo (tarea T4) o poné la ruta en CLOUDFLARED_PATH del .env.",
+                "No encontré cloudflared. Ejecutá instalar.bat o poné la ruta en CLOUDFLARED_PATH del .env.",
                 retriable=False,
             ) from exc
         threading.Thread(target=self._read, daemon=True).start()

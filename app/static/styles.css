@@ -48,7 +48,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 
 .field { display: block; margin: .6rem 0; }
 .field > span { display: flex; justify-content: space-between; font-size: .9rem; font-weight: 600; margin-bottom: .25rem; }
-textarea, input[type=text], input[type=datetime-local], select { width: 100%; font: inherit; padding: .55rem .7rem; border-radius: 10px; border: 1px solid var(--line); background: var(--field); color: var(--ink); }
+textarea, input[type=text], input[type=password], input[type=datetime-local], select { width: 100%; font: inherit; padding: .55rem .7rem; border-radius: 10px; border: 1px solid var(--line); background: var(--field); color: var(--ink); }
 .when { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
 .when input[type=datetime-local] { width: auto; }
 .counter.over { color: var(--err); }
@@ -117,3 +117,8 @@ button.secondary, button.small { color: var(--ink); }
 .inbox-item { display: flex; align-items: center; gap: .6rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: 10px; }
 .inbox-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .inbox-item .actions, .inbox-head .actions { margin: 0; }
+
+/* claves de cada red */
+.keys { margin-top: .6rem; border-top: 1px dashed var(--line); padding-top: .6rem; }
+.keys summary { cursor: pointer; font-weight: 600; font-size: .9rem; }
+.keys .actions { margin-top: .8rem; }

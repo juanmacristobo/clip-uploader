@@ -154,8 +154,8 @@ class Instagram(Platform):
                     return str(ig["id"]), ig.get("username")
         raise PlatformError(
             "Me conecté a Meta, pero no encontré tu cuenta de Instagram. Revisá que la configuración de "
-            "Facebook Login for Business tenga tu cuenta de IG como asset, o poné su ID en INSTAGRAM_USER_ID "
-            "del .env y volvé a conectar.")
+            "Facebook Login for Business tenga tu cuenta de IG como asset, o poné su ID en Cuentas → "
+            "Cambiar claves (ID de la cuenta de Instagram) y volvé a conectar.")
 
     async def exchange_code(self, code: str, verifier: str | None = None) -> dict:
         resp = await self.http.get(f"{self.graph}/oauth/access_token", params={
@@ -305,8 +305,8 @@ class Instagram(Platform):
             except ResumableUploadError as exc:
                 if not self.tunnel_available():
                     raise PlatformError(
-                        exc.message + " Plan B: instalá cloudflared (en PowerShell: "
-                        "winget install --id Cloudflare.cloudflared), reiniciá la app y tocá Reintentar: "
+                        exc.message + " Plan B: instalá cloudflared (ejecutá "
+                        "instalar.bat), reiniciá la app y tocá Reintentar: "
                         "la app usa el túnel sola cuando la subida directa falla.") from exc
                 log.warning("Instagram: subida directa falló (%s); pruebo con el túnel", exc.message)
                 await on_status(states.SUBIENDO)

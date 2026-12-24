@@ -224,7 +224,7 @@ async def test_oauth_no_ig_account_found(settings, db, http):
     respx.get(f"{G}/oauth/access_token").mock(return_value=httpx.Response(200, json={"access_token": "SYS"}))
     respx.get(f"{G}/me/assigned_instagram_accounts").mock(return_value=httpx.Response(200, json={"data": []}))
     respx.get(f"{G}/me/accounts").mock(return_value=httpx.Response(200, json={"data": []}))
-    with pytest.raises(PlatformError, match="INSTAGRAM_USER_ID"):
+    with pytest.raises(PlatformError, match="Cambiar claves"):
         await ig.exchange_code("CODE")
 
 

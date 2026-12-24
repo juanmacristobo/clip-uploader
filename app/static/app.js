@@ -479,12 +479,12 @@ async function jobAction(act, id, post) {
 }
 
 // ---------- cuentas ----------
-async function loadAccounts() {
+async function loadAccounts(only) { // only = redibujar una sola tarjeta, sin perder lo que estés escribiendo en las otras
   const s = await loadStatus();
-  $("#accounts").innerHTML = Object.entries(s.accounts).map(([n, a]) => {
+  const cards = Object.entries(s.accounts).filter(([n]) => !only || n === only).map(([n, a]) => {
     let st, btn;
     if (a.missing_credentials.length) {
-      st = `<span class="error-msg">Faltan en <code>.env</code>: ${a.missing_credentials.map(esc).join(", ")}</span>`;
+      st = `<span class="error-msg">Todavía no cargaste las claves de esta red.</span>`;
       btn = "";
     } else if (a.connected && a.status === "vencida") {
       st = `<span class="error-msg">Token vencido${a.account_name ? " (" + esc(a.account_name) + ")" : ""}</span>`;
@@ -497,12 +497,59 @@ async function loadAccounts() {
       st = "Desconectada";
       btn = `<a href="/auth/${n}/start"><button class="primary">Conectar</button></a>`;
     }
-    return `<div class="card"><h3>${NETS[n].label}</h3><p>${st}</p><div class="actions">${btn}</div>
-      <p class="muted">Redirect URI para la consola: <code>${esc(a.redirect_uri)}</code></p></div>`;
+    const uri = n === "instagram" && a.redirect_uri.startsWith("http://")
+      ? "Meta pide una dirección https: usá tu página puente (está en el tutorial)."
+      : `Redirect URI para la consola: <code>${esc(a.redirect_uri)}</code>`;
+    return `<div class="card" data-card="${n}"><h3>${NETS[n].label}</h3><p>${st}</p>${btn ? `<div class="actions">${btn}</div>` : ""}
+      <p class="muted">${uri}</p>
+      <details class="keys" data-keys="${n}" ${a.missing_credentials.length ? "open" : ""}>
+        <summary>${a.missing_credentials.length ? "Cargar claves" : "Cambiar claves"}</summary><form></form></details></div>`;
   }).join("");
+  if (only) $(`[data-card="${only}"]`).outerHTML = cards;
+  else $("#accounts").innerHTML = cards;
+  document.querySelectorAll("details[data-keys]").forEach((d) => {
+    d.ontoggle = () => { if (d.open) loadKeys(d); };
+    if (d.open) loadKeys(d);
+  });
   document.querySelectorAll("[data-disc]").forEach((b) => (b.onclick = async () => {
-    await api(`/api/accounts/${b.dataset.disc}/disconnect`, { method: "POST" }); loadAccounts();
+    await api(`/api/accounts/${b.dataset.disc}/disconnect`, { method: "POST" }); loadAccounts(b.dataset.disc);
   }));
+}
+
+// ---------- claves de cada red ----------
+const TUTORIAL = "https://github.com/juanmacristobo/clip-uploader/blob/main/docs/TUTORIAL.md";
+const TUTORIAL_STEP = { instagram: "paso-5-instagram", youtube: "paso-4-youtube", tiktok: "paso-3-tiktok" };
+async function loadKeys(box) {
+  const n = box.dataset.keys, form = $("form", box);
+  if (form.dataset.loaded) return;
+  form.dataset.loaded = "1";
+  let fields;
+  try { fields = await api("/api/credentials/" + n); }
+  catch (err) { delete form.dataset.loaded; return banner(esc(err.message), "err"); }
+  form.innerHTML = `<p class="muted">¿De dónde salen? Seguí el <a href="${TUTORIAL}#${TUTORIAL_STEP[n]}" target="_blank" rel="noopener">tutorial</a>. Se guardan solo en esta PC.</p>
+    ${fields.map((f) => `<label class="field"><span>${esc(f.label)}${f.optional ? " (opcional)" : ""}</span>
+      <input type="${f.secret ? "password" : "text"}" name="${f.key}" value="${esc(f.value)}" autocomplete="${f.secret ? "new-password" : "off"}" spellcheck="false"
+        ${f.optional || f.set ? "" : "required"} placeholder="${f.secret && f.set ? "Ya está guardado. Dejalo vacío para no cambiarlo" : ""}">
+      <small class="muted">${esc(f.hint)}</small></label>`).join("")}
+    <div class="actions"><button type="submit" class="primary">Guardar claves</button></div>`;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const values = {};
+    for (const f of fields) {
+      const v = form.elements[f.key].value.trim();
+      if (f.secret ? v : v !== f.value) values[f.key] = v;
+    }
+    if (!Object.keys(values).length) return banner("No cambiaste ninguna clave.");
+    const btn = $("button", form); btn.disabled = true;
+    try {
+      const r = await api("/api/credentials/" + n, { method: "PUT", body: JSON.stringify({ values }) });
+      const connected = state.status.accounts[n].connected;
+      await loadAccounts(n);
+      banner(!r.changed.length ? "Esas claves ya estaban guardadas."
+        : `Claves guardadas ✓ Ahora tocá <strong>${connected ? "Reconectar" : "Conectar"}</strong> en ${esc(NETS[n].label)}.`, "ok");
+    } catch (err) { btn.disabled = false; banner(esc(err.message), "err"); }
+    window.scrollTo({ top: 0 });
+  };
 }
 
 // ---------- ajustes ----------
@@ -518,8 +565,8 @@ async function loadSettings() {
   f.watch_folder.placeholder = s.settings.watch_folder_default || "";
   paintWatchStatus();
   $("#tools").innerHTML = `
-    <li>${s.tools.ffprobe ? "✓" : "✗"} ffprobe (FFmpeg) ${s.tools.ffprobe ? "" : "— no lo encuentro: instalalo (T4)"}</li>
-    <li>${s.tools.cloudflared ? "✓" : "✗"} cloudflared ${s.tools.cloudflared ? "" : "— no instalado: solo hace falta para el plan B de Instagram (INSTAGRAM_UPLOAD=tunnel)"}</li>`;
+    <li>${s.tools.ffprobe ? "✓" : "✗"} ffprobe (FFmpeg) ${s.tools.ffprobe ? "" : "— no lo encuentro: ejecutá <code>instalar.bat</code>"}</li>
+    <li>${s.tools.cloudflared ? "✓" : "✗"} cloudflared ${s.tools.cloudflared ? "" : "— no lo encuentro: hace falta para los clips largos de Instagram. Ejecutá <code>instalar.bat</code>"}</li>`;
 }
 $("#settings-form").addEventListener("submit", (e) => { e.preventDefault(); e.target.dispatchEvent(new Event("change")); });
 $("#settings-form").addEventListener("change", async () => {
@@ -622,7 +669,7 @@ async function paintWatchStatus() {
     const d = await api("/api/inbox");
     if (!d.enabled) { el.textContent = "Apagada."; return; }
     el.innerHTML = d.exists ? `✓ Mirando <code>${esc(d.folder)}</code>. Si dejás el campo vacío usa la de por defecto.`
-      : `<span class="error-msg">✗ No encuentro <code>${esc(d.folder)}</code>. Pegá la ruta completa, por ejemplo <code>D:\\videitos\\clips\\editados</code>.</span>`;
+      : `<span class="error-msg">✗ No encuentro <code>${esc(d.folder)}</code>. Pegá la ruta completa de la carpeta donde exportás tus clips.</span>`;
   } catch { el.textContent = ""; }
 }
 

@@ -35,7 +35,7 @@ def extract_frame(video: Path, seconds: float, ffmpeg: str = "ffmpeg",
         result = subprocess.run(cmd, capture_output=True, timeout=60)
     except FileNotFoundError as exc:
         raise ThumbnailError(
-            "No encontré ffmpeg. Instalá FFmpeg (tarea T4) o poné la ruta en FFMPEG_PATH del .env.") from exc
+            "No encontré ffmpeg. Ejecutá instalar.bat o poné la ruta en FFMPEG_PATH del .env.") from exc
     except subprocess.TimeoutExpired as exc:
         raise ThumbnailError("ffmpeg tardó demasiado en sacar el cuadro.") from exc
     if result.returncode != 0 or not result.stdout.startswith(JPEG_MAGIC):

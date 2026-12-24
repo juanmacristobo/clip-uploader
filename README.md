@@ -31,32 +31,24 @@ App local que corre en tu PC: al instante o programado, sin servicios pagos.
 
 ## 🚀 Inicio rápido
 
-```powershell
-copy .env.example .env    # completá tus claves
-notepad .env
-uv run app                # o doble clic en iniciar.bat → abre http://localhost:8000
-```
+1. Bajá la app: **Code → Download ZIP** en esta página, y descomprimila en una carpeta tuya (por ejemplo, el Escritorio).
+2. Doble clic en **`instalar.bat`**: instala uv, FFmpeg y cloudflared. Saltea lo que ya tengas.
+3. Doble clic en **`iniciar.bat`**: abre http://localhost:8000. La ventana negra tiene que quedar abierta mientras uses la app.
+4. En **Cuentas**, pegá las claves de cada red y tocá **Conectar**.
 
-Después: **Cuentas → Conectar** en cada red, y a publicar. La ventana negra tiene que quedar abierta mientras uses la app.
+Las claves las sacás vos, gratis, de Meta, Google y TikTok. Es la parte más larga y se hace una sola vez: **[tutorial paso a paso](docs/TUTORIAL.md)**. No hace falta usar las tres redes: podés empezar por una.
 
 > [!CAUTION]
-> El `.env` tiene tus claves: **vive solo en tu PC, nunca lo compartas ni lo pegues en un chat.**
+> Las claves se guardan en el archivo `.env`: **vive solo en tu PC, nunca lo compartas ni lo pegues en un chat.**
 
 <details>
-<summary><b>⚙️ Requisitos y claves (una sola vez)</b></summary>
+<summary><b>⚙️ Otras opciones</b></summary>
 
-Pasos completos en `guias/tareas-previas-T0-T4.md`.
+Si preferís editar a mano, copiá `.env.example` como `.env`, completalo y reiniciá la app. Ahí también están comentadas las opciones extra (puerto, `INSTAGRAM_UPLOAD=tunnel`, `WATCH_FOLDER`, rutas de herramientas).
 
-| Tarea | Qué es | Te da |
-|:---:|---|---|
-| **T1** | App de Meta con Unified login (Facebook Login for Business), token de system user, permisos `instagram_basic` + `instagram_content_publish` | `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`, `INSTAGRAM_CONFIG_ID` |
-| **T2** | Proyecto de Google Cloud con YouTube Data API v3 y OAuth (app web) "In production" | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` |
-| **T3** | App de TikTok for Developers (Desktop) en Sandbox, con Login Kit + Content Posting API | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET` |
-| **T4** | Instalar **uv**, **FFmpeg** y **cloudflared** (`uv --version`, `ffprobe -version`, `cloudflared --version`) | Arrancar la app, validar videos y el túnel de Instagram |
+Al guardar claves desde la app solo cambian esas líneas del `.env`, y la primera vez queda una copia del anterior en `.env.bak`.
 
-Redirect URIs (exactas, sin barra al final): `http://localhost:8000/auth/{instagram,youtube,tiktok}/callback`
-
-En el `.env`, cada valor va después del `=`, sin comillas ni espacios. Si cambiás algo, reiniciá la app. Las opciones extra (puerto, `INSTAGRAM_UPLOAD=tunnel`, `WATCH_FOLDER`, rutas de herramientas) están comentadas en `.env.example`.
+Redirect URIs (exactas, sin barra al final): `http://localhost:8000/auth/{instagram,youtube,tiktok}/callback`. Meta no acepta `http://localhost`, así que Instagram usa además una [página puente](docs/TUTORIAL.md#paso-2-tu-página-web-gratis).
 
 </details>
 
@@ -90,7 +82,7 @@ Con un clip vertical de 10–30 s:
 - [ ] Programar otro para dentro de 10 min y ver que sale.
 - [ ] Desconectar una cuenta, publicar (da Error), reconectar y **Reintentar**: sale solo en esa red.
 
-Si algo falla, pasá el mensaje de error de la pantalla de detalle. **Nunca el `.env`.**
+Si algo falla, mirá [Problemas comunes](docs/TUTORIAL.md#problemas-comunes). Si pedís ayuda, pasá el mensaje de error de la pantalla. **Nunca el `.env`.**
 
 </details>
 
@@ -102,4 +94,4 @@ uv run pytest    # las APIs están simuladas, no tocan tus cuentas
 
 `app/` tiene la API FastAPI (`main.py`), la lógica de publicación (`service.py`, `scheduler.py`), una carpeta por red en `platforms/` y la interfaz en `static/`. El diseño completo está en [SPEC.md](SPEC.md).
 
-🔒 Tus datos quedan en tu PC y fuera del repo: `.env`, `data/app.db` (tokens e historial), `data/uploads/` y `data/para-tiktok/`.
+🔒 Tus datos quedan en tu PC y fuera del repo: `.env` (y su copia `.env.bak`), `data/app.db` (tokens e historial), `data/uploads/` y `data/para-tiktok/`.

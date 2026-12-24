@@ -63,7 +63,7 @@ def probe_file(path: Path, ffprobe: str = "ffprobe") -> dict:
         )
     except FileNotFoundError as exc:
         raise ProbeError(
-            "No encontré ffprobe. Instalá FFmpeg (tarea T4) o poné la ruta en FFPROBE_PATH del .env."
+            "No encontré ffprobe. Ejecutá instalar.bat o poné la ruta en FFPROBE_PATH del .env."
         ) from exc
     if result.returncode != 0:
         raise ProbeError(f"ffprobe no pudo leer el archivo: {result.stderr.strip()[:300]}")

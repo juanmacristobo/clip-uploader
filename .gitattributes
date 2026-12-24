@@ -1,0 +1,2 @@
+# Los .bat van siempre con fin de linea de Windows, tambien al bajar el ZIP de GitHub
+*.bat -text

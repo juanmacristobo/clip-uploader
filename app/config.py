@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 @dataclass
 class Settings:
     port: int = 8000
+    env_file: Path = field(default_factory=lambda: ROOT / ".env")
     data_dir: Path = field(default_factory=lambda: ROOT / "data")
     instagram_app_id: str = ""
     instagram_app_secret: str = ""

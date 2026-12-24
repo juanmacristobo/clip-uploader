@@ -18,7 +18,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from app import db as st
 from app.config import Settings, load_settings
 from app.db import Database, parse_iso
+from app.envfile import CredentialError, credentials_view, save_credentials
 from app.platforms.base import Platform, PlatformError
 from app.platforms.instagram import Instagram
 from app.platforms.tiktok import MODES as TIKTOK_MODES
@@ -84,6 +85,10 @@ class TemplateIn(BaseModel):
 
 class LinkIn(BaseModel):
     link: str
+
+
+class CredentialsIn(BaseModel):
+    values: dict[str, str]
 
 
 class SettingsIn(BaseModel):
@@ -188,8 +193,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         p = get_platform(name)
         missing = p.missing_credentials()
         if missing:
-            return HTMLResponse(_page(f"Faltan datos en el archivo .env: {', '.join(missing)}. "
-                                      "Completalos y reiniciá la app."), status_code=400)
+            return HTMLResponse(_page(f"Faltan claves de {p.label}: {', '.join(missing)}. "
+                                      "Cargalas en la pantalla Cuentas."), status_code=400)
         state = secrets.token_urlsafe(24)
         verifier = secrets.token_urlsafe(64)[:96] if p.uses_pkce else None
         db.save_oauth_state(state, name, verifier)
@@ -220,6 +225,33 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         get_platform(name)
         db.delete_account(name)
         return {"ok": True}
+
+    # --- claves de cada red (.env) ---
+    def only_from_this_app(request: Request) -> None:
+        """Las claves solo se ven y se cambian desde la app abierta en esta PC, no desde otra página web."""
+        host = request.headers.get("host", "")
+        origin = request.headers.get("origin")
+        if (urlsplit(f"//{host}").hostname not in ("localhost", "127.0.0.1", "::1")
+                or (origin and urlsplit(origin).netloc != host)):
+            raise HTTPException(403, "Las claves solo se pueden cambiar desde la app en esta PC.")
+
+    @app.get("/api/credentials/{name}")
+    async def get_credentials(name: str, request: Request):
+        only_from_this_app(request)
+        get_platform(name)
+        return credentials_view(settings, name)
+
+    @app.put("/api/credentials/{name}")
+    async def put_credentials(name: str, body: CredentialsIn, request: Request):
+        only_from_this_app(request)
+        p = get_platform(name)
+        try:
+            changed = save_credentials(settings, name, body.values)
+        except CredentialError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(500, f"No pude escribir el archivo .env: {exc}") from exc
+        return {"changed": changed, "missing_credentials": p.missing_credentials()}
 
     # --- subir y validar ---
     @app.post("/api/uploads")
