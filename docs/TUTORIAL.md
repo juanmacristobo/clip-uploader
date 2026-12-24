@@ -1,19 +1,15 @@
 # Tutorial: poner a andar Clip Uploader
 
-Es gratis y se hace una sola vez. Hacé solo las redes que quieras usar.
+Es gratis y se hace una sola vez. Necesitás Windows 10 u 11 y una cuenta de Google.
 
-Necesitás Windows 10 u 11, una cuenta de Google y una de [GitHub](https://github.com/signup).
-
-| Paso | Qué hacés |
-|:---:|---|
-| **1** | [Instalar la app](#paso-1-instalar-la-app) |
-| **2** | Publicar tu página web gratis, que piden las tres redes: en GitHub creá un repositorio **público** llamado `TU-USUARIO.github.io` y subí **todo lo que hay dentro** de la carpeta `docs/sitio` (también la carpeta `cb`). En unos minutos se ve en `https://TU-USUARIO.github.io/` |
-| **3** | [Conectar TikTok](#paso-3-tiktok) |
-| **4** | [Conectar YouTube](#paso-4-youtube) |
-| **5** | [Conectar Instagram](#paso-5-instagram) |
-| **6** | [Publicar tu primer clip](#paso-6-primer-clip) |
-
-En todo el tutorial, cambiá `TU-USUARIO` por tu usuario de GitHub.
+| | Paso | Qué hacés |
+|---|:---:|---|
+| **Preparación** | 1 | [Instalar la app](#paso-1-instalar-la-app) |
+| | 2 | [Publicar tu página web en GitHub](#paso-2-tu-página-web-en-github) |
+| **Redes** (solo las que uses) | 3 | [Conectar TikTok](#paso-3-tiktok) |
+| | 4 | [Conectar YouTube](#paso-4-youtube) |
+| | 5 | [Conectar Instagram](#paso-5-instagram) |
+| **A publicar** | 6 | [Subir tu primer clip](#paso-6-primer-clip) |
 
 ## Paso 1: Instalar la app
 
@@ -23,6 +19,17 @@ En todo el tutorial, cambiá `TU-USUARIO` por tu usuario de GitHub.
 4. Doble clic en **`iniciar.bat`**. La app se abre en http://localhost:8000.
 
 No cierres la ventana negra mientras uses la app.
+
+## Paso 2: Tu página web en GitHub
+
+Hacelo antes de conectar cualquier red: TikTok y YouTube piden una página web tuya con política de privacidad, e Instagram la usa para volver a la app después de iniciar sesión. Las páginas ya están hechas, solo hay que subirlas.
+
+1. Creá una cuenta gratis en [GitHub](https://github.com/signup), si no tenés.
+2. [Creá un repositorio](https://github.com/new) **Public** con el nombre `TU-USUARIO.github.io`.
+3. En el repositorio, tocá **uploading an existing file**. Arrastrá **todo lo que hay dentro** de la carpeta `docs/sitio` de la app, también la carpeta `cb`, y tocá **Commit changes**.
+4. Esperá unos minutos y abrí `https://TU-USUARIO.github.io/`. Si ves la página de Clip Uploader, está lista.
+
+Acá y en los pasos que siguen, cambiá `TU-USUARIO` por tu usuario de GitHub. No borres el repositorio: las redes lo siguen usando.
 
 ## Paso 3: TikTok
 
