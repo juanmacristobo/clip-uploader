@@ -48,7 +48,7 @@ Si preferís editar a mano, copiá `.env.example` como `.env`, completalo y rein
 
 Al guardar claves desde la app solo cambian esas líneas del `.env`, y la primera vez queda una copia del anterior en `.env.bak`.
 
-Redirect URIs (exactas, sin barra al final): `http://localhost:8000/auth/{instagram,youtube,tiktok}/callback`. Meta no acepta `http://localhost`, así que Instagram usa además una [página puente](docs/TUTORIAL.md#paso-2-tu-página-web-gratis).
+Redirect URIs (exactas, sin barra al final): `http://localhost:8000/auth/{instagram,youtube,tiktok}/callback`. Meta no acepta `http://localhost`, así que Instagram usa además una página puente, que se publica en el paso 2 del [tutorial](docs/TUTORIAL.md).
 
 </details>
 
