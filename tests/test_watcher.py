@@ -173,3 +173,20 @@ def test_inbox_use_loads_clip_maker_text(client, folder, settings, db):
     assert use() is None
     side.write_text(json.dumps({"title": "de otro programa"}), encoding="utf-8")
     assert use() is None
+
+
+def test_new_version_replaces_the_old_entry(db, folder):
+    clock = Clock()
+    w = make_watcher(db, folder, clock)
+    clip = folder / "a.mp4"
+
+    def export(size):
+        clip.write_bytes(b"1" * size)
+        os.utime(clip, (time.time() + size, time.time() + size))
+        w.scan(); clock.t += 5; w.scan()
+        return [i["size"] for i in db.list_inbox()]
+    assert export(10) == [10]
+    assert export(20) == [20]  # una sola entrada, la del video actual
+    db.create_post("a.mp4", str(clip), "", None, {})
+    db.set_inbox_status(db.list_inbox()[0]["id"], "usado")
+    assert export(30) == [30]  # ya publicado, pero esta versión es nueva

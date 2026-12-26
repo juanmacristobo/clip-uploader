@@ -246,9 +246,12 @@ class Database:
 
     def add_inbox(self, path: str, filename: str, size: int, mtime: float) -> int | None:
         """Anota un clip nuevo. Si ya hay una publicación con ese nombre de archivo, lo marca como usado
-        (así los clips viejos que ya subiste no aparecen como nuevos). Devuelve el id si quedó 'nuevo'."""
+        (así los clips viejos que ya subiste no aparecen como nuevos). Si el archivo ya estaba anotado y cambió,
+        es una versión nueva: reemplaza a la anterior en la lista. Devuelve el id si quedó 'nuevo'."""
         already = self.one("SELECT id FROM posts WHERE filename = ? ORDER BY id DESC LIMIT 1", (filename,))
-        status = INBOX_USADO if already else INBOX_NUEVO
+        seen = self.one("SELECT 1 FROM inbox WHERE path = ?", (path,))
+        status = INBOX_USADO if already and not seen else INBOX_NUEVO
+        self.execute("DELETE FROM inbox WHERE path = ? AND status = ?", (path, INBOX_NUEVO))
         cur = self.execute(
             "INSERT OR IGNORE INTO inbox(path, filename, size, mtime, detected_at, status, post_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
