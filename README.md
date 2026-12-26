@@ -26,7 +26,7 @@ App local que corre en tu PC: al instante o programado, sin servicios pagos.
 - 🔍 **Revisa el clip antes** con `ffprobe` y te dice qué red lo acepta y por qué no.
 - 🗓️ **Ahora o programado**, con reintentos por red (Instagram reintenta solo).
 - 🖼️ **Miniatura de YouTube** desde un cuadro del clip o una imagen tuya.
-- 📁 **Carpeta vigilada:** los clips que exportás aparecen solos en la app (no publica nada sin vos).
+- 📁 **Carpeta vigilada:** los clips que exportás aparecen solos en la app (no publica nada sin vos). Si el clip viene de [Clip Maker](https://github.com/juanmacristobo/clip-maker), también carga su título, descripción y hashtags.
 - 📊 **Métricas:** vistas, likes, comentarios y compartidos de cada red.
 
 ## 🚀 Inicio rápido

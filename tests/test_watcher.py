@@ -156,3 +156,20 @@ def test_use_missing_file(client, folder):
     [item] = client.post("/api/inbox/scan").json()["items"]
     clip.unlink()
     assert client.post(f"/api/inbox/{item['id']}/use").status_code == 404
+
+
+def test_inbox_use_loads_clip_maker_text(client, folder, settings, db):
+    import json
+    (folder / "nuevo.mp4").write_bytes(b"x" * 10)
+    client.post("/api/inbox/scan")
+    [item] = client.post("/api/inbox/scan").json()["items"]  # el .json no aparece como clip
+    use = lambda: client.post(f"/api/inbox/{item['id']}/use").json()["suggested"]  # noqa: E731
+    assert use() is None
+    side = folder / "nuevo.json"
+    side.write_text(json.dumps({"app": "clip-maker", "title": "un título", "description": "Qué día",
+                                "hashtags": ["vlog", "#argentina", 3, ""]}), encoding="utf-8")
+    assert use() == {"title": "un título", "text": "Qué día\n\n#vlog #argentina"}
+    side.write_text("{roto", encoding="utf-8")
+    assert use() is None
+    side.write_text(json.dumps({"title": "de otro programa"}), encoding="utf-8")
+    assert use() is None

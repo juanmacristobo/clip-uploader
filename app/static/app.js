@@ -114,6 +114,7 @@ async function inboxAction(act, id, btn) {
       if (!state.status) await loadStatus();
       $("#inbox").hidden = true;
       showCompose();
+      applySuggested(body.suggested);
       return;
     }
     loadInbox();
@@ -208,6 +209,16 @@ function renderPerNetwork() {
   });
   renderTemplateBars();
   syncTexts();
+}
+
+// Texto que dejó Clip Maker junto al clip. Queda cargado en el formulario y se puede cambiar.
+function applySuggested(s) {
+  if (!s || $("#base-text").value.trim()) return; // no pisa algo que ya escribiste
+  $("#base-text").value = s.text;
+  const title = $("#per-network [data-kind=title]");
+  if (title && s.title) { title.value = s.title; state.edited["youtube:title"] = true; }
+  syncTexts();
+  banner("Cargué el título, la descripción y los hashtags de Clip Maker. Revisalos antes de publicar.");
 }
 
 function syncTexts() {

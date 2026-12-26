@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import db as st
+from app.clip_text import read_clip_text
 from app.config import Settings, load_settings
 from app.db import Database, parse_iso
 from app.envfile import CredentialError, credentials_view, save_credentials
@@ -360,7 +361,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             dest.unlink(missing_ok=True)
             raise HTTPException(400, str(exc)) from exc
         return {"upload_id": upload_id, "filename": item["filename"], "validation": validation,
-                "inbox_id": item_id}
+                "inbox_id": item_id, "suggested": await asyncio.to_thread(read_clip_text, src)}
 
     @app.post("/api/inbox/{item_id}/dismiss")
     async def inbox_dismiss(item_id: int):
