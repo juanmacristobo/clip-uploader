@@ -152,3 +152,13 @@ def test_chunk_plan_rules():
     assert ranges[0][0] == 0 and ranges[-1][1] == size - 1
     assert ranges[-1][1] - ranges[-1][0] + 1 <= 128 * MB
     assert sum(e - s + 1 for s, e in ranges) == size
+
+
+@pytest.mark.parametrize("size", [5 * MB, 7 * MB + 1, 10 * MB, 10 * MB + 1, 15_846_871, 18_997_414,
+                                  20 * MB - 1, 20 * MB, 33_577_722, 118_680_400])
+def test_chunk_plan_never_declares_less_than_it_sends(size):
+    cs, n = chunk_plan(size)
+    ranges = chunk_ranges(size, cs, n)
+    assert 5 * MB <= cs <= 64 * MB and n == size // cs
+    assert n > 1 or cs == size  # una sola parte: el tamaño declarado es el del video
+    assert sum(e - s + 1 for s, e in ranges) == size and ranges[-1][1] == size - 1

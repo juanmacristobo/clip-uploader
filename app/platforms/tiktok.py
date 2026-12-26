@@ -74,9 +74,13 @@ def chunk_plan(size: int, chunk_size: int = CHUNK_SIZE) -> tuple[int, int]:
     - Menos de 5 MB: va entero, en una sola parte.
     - Si no, partes de `chunk_size` (entre 5 y 64 MB); la última se queda con el resto
       (puede llegar hasta 128 MB), por eso se redondea hacia abajo.
+    - Entre 10 y 20 MB: dos mitades. Con partes de 10 MB quedaría una sola, más grande que el
+      `chunk_size` declarado, y TikTok lo rechaza ("The chunk size is invalid").
     """
     if size < MIN_CHUNK:
         return size, 1
+    if chunk_size < size < 2 * chunk_size and size // 2 >= MIN_CHUNK:
+        chunk_size = size // 2
     chunk_size = min(chunk_size, size)
     return chunk_size, max(1, size // chunk_size)
 
